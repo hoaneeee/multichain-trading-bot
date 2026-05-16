@@ -1,174 +1,195 @@
-# VQuant — Multi-Chain Trading Bot
+# VQuant Multi-Chain Execution Bot
 
-<p align="center">
-  <strong>Desktop trading terminal for DeFi strategies across Ethereum, BSC, Polygon & Solana</strong>
-</p>
+**An institutional-grade, high-performance automated trading system for multi-chain DeFi execution.**
+
+Built for professional crypto traders who demand speed, reliability, and cross-chain execution capabilities. The system combines **Token Sniping**, **MEV/Front-running**, and **Cross-DEX Arbitrage** into a unified desktop application powered by Electron.
 
 ---
 
-## Features
+## 📸 Product Screenshots
 
-| Module | Description |
-|:-------|:------------|
-| **Coin Sniper** | Detects new liquidity pools on DEXs and auto-buys within seconds of launch |
-| **Arbitrage Engine** | Scans price differences across DEXs and executes profitable swaps |
-| **MEV Front-Running** | Monitors mempool for large pending swaps and front-runs them |
-| **Sandwich Strategy** | Places buy-before + sell-after around target transactions |
-| **Price Prediction** | Technical analysis with SMA, EMA, RSI, MACD, Bollinger Bands |
-| **TradingView Charts** | Professional candlestick charts with indicator overlays |
+### Dashboard — Real-time Portfolio Overview
+![Dashboard](screenshots/dashboard.png)
+> Unified portfolio view across all supported chains. Real-time P&L tracking, wallet balances, and active strategy monitoring.
 
-## Supported Chains & DEXs
+### Sniper Module — Sub-second Token Acquisition
+![Sniper](screenshots/sniper.png)
+> Automated new token detection and instant execution. Supports Solana (Jupiter/Raydium) and EVM chains (PancakeSwap, Uniswap). Configurable slippage, gas strategies, and auto-sell parameters.
 
-| Chain | DEXs |
-|:------|:-----|
-| Ethereum | Uniswap V2, Uniswap V3, SushiSwap |
-| BSC | PancakeSwap, BiSwap |
-| Polygon | QuickSwap, SushiSwap |
-| Solana | Jupiter, Raydium |
+### MEV Module — Mempool Intelligence
+![MEV](screenshots/mev.png)
+> Real-time mempool scanning for front-running and sandwich attack opportunities on BSC. Dynamic position sizing based on wallet balance percentage.
 
-## Installation
+### Arbitrage Module — Cross-DEX Price Discovery
+![Arbitrage](screenshots/arbitrage.png)
+> Simultaneous monitoring of price differentials across multiple DEXes. Automated execution when spread exceeds configurable thresholds.
 
-### From Release (.exe)
-1. Download `VQuant-Setup-x.x.x.exe` from Releases
-2. Run the installer
-3. Launch VQuant from Start Menu or Desktop
+### Charts — Technical Analysis
+![Charts](screenshots/charts.png)
+> Integrated TradingView-style charting with real-time price feeds across all monitored tokens and pairs.
 
-### From Source
-```bash
-# Clone repository
-git clone <repo-url>
-cd multichain-trading-bot
+### Code Snapshot — Electron Main Process
+![Code Snapshot](screenshots/code-snapshot.png)
+> A glimpse into the application's core architecture. Built with TypeScript, Electron, and a modular chain-adapter pattern for maximum extensibility and reliability.
 
-# Install dependencies
-npm install
+---
 
-# Run in development mode
-npm run dev
-
-# Build for production
-npm run build
-
-# Package as .exe
-npm run package
-```
-
-## Getting Started
-
-### 1. Create or Import Wallet
-- Click the **wallet icon** in the top bar
-- Choose **Generate New Wallet** or **Import Seed Phrase** / **Import Private Key**
-- Set a master password (used to encrypt your keys with AES-256)
-- Your private keys are stored locally and never leave your machine
-
-### 2. Configure RPC Endpoints
-- Go to **Settings** page
-- Enter your RPC URLs for each chain:
-  - **Ethereum**: `https://eth-mainnet.g.alchemy.com/v2/YOUR_KEY` or free: `https://ethereum-rpc.publicnode.com`
-  - **BSC**: `https://bsc-dataseed1.binance.org` (free)
-  - **Polygon**: `https://polygon-rpc.com` (free)
-  - **Solana**: `https://api.mainnet-beta.solana.com` (free)
-- Click **Connect** for each chain
-
-### 3. Start Coin Sniper
-1. Go to **Sniper** page
-2. Select target **DEX** (e.g., PancakeSwap on BSC)
-3. Set **Buy Amount** (in native token, e.g., 0.05 BNB)
-4. Adjust **Slippage** (15-25% recommended for new tokens)
-5. Set **Take Profit** target (e.g., 5x) and **Stop Loss** (e.g., -50%)
-6. Enable **Honeypot Check** (recommended)
-7. Toggle **Auto-Execute** ON
-8. Click **▶ Start Sniper**
-9. Bot will monitor for new pools and auto-buy when detected
-
-### 4. Start Arbitrage Scanner
-1. Go to **Arbitrage** page
-2. Select **Chain** and **DEX Pair** (e.g., PancakeSwap ↔ BiSwap on BSC)
-3. Set **Max Trade Size** and **Min Profit Threshold**
-4. Toggle **Auto-Execute** if desired
-5. Click **▶ Start Scanner**
-6. Bot scans prices and executes when spread exceeds threshold
-
-### 5. Start MEV Monitor
-1. Go to **MEV** page
-2. Select **Chain** (Ethereum recommended for MEV)
-3. Toggle **Front-Running** and/or **Sandwich**
-4. Set **Gas Multiplier** (1.5x default)
-5. Set **Min Target Size** ($5,000+ recommended)
-6. Click **▶ Start MEV**
-7. Bot monitors mempool/blocks for large swap targets
-
-### 6. View Charts & Signals
-1. Go to **Charts** page
-2. Select coin pair and timeframe
-3. Enable indicators: SMA, EMA, RSI, MACD, Bollinger
-4. View Buy/Sell markers on chart
-5. Check **Price Prediction Signals** panel for aggregate signal
-
-## Architecture
+## 🏗️ System Architecture
 
 ```
-┌──────────────────────────────────────────┐
-│              Electron Shell              │
-├──────────────┬───────────────────────────┤
-│   Main       │        Renderer          │
-│   Process    │        (React UI)        │
-│              │                          │
-│  wallet.ts   │   Dashboard.tsx          │
-│  crypto.ts   │   Sniper.tsx             │
-│  tx-mgr.ts   │   Arbitrage.tsx          │
-│              │   MEV.tsx                │
-│  chain-      │   Charts.tsx             │
-│  adapters/   │   Settings.tsx           │
-│  ├ evm       │                          │
-│  └ solana    │   stores/ (Zustand)      │
-│              │   components/            │
-│  strategies/ │                          │
-│  ├ sniper    ├───────────────────────────┤
-│  ├ arb       │   IPC Bridge (preload)   │
-│  └ mev       │   30+ channels           │
-└──────────────┴───────────────────────────┘
+VQuant Multi-Chain Execution Engine
+│
+├── 🎯 Sniper Engine
+│   ├── Solana Pipeline
+│   │   ├── Jupiter Aggregator (multi-hop routing)
+│   │   ├── Raydium Direct (fallback DEX)
+│   │   ├── 4-Retry Logic with Route Cycling
+│   │   └── Skip Preflight + Priority Fees
+│   ├── EVM Pipeline
+│   │   ├── PancakeSwap V2/V3 (BSC)
+│   │   ├── Uniswap V2/V3 (Ethereum)
+│   │   └── Honeypot Detection (GoPlus API)
+│   └── Force-Execute Mode
+│       └── Bypass safety checks when autoExecute=true
+│
+├── 💰 MEV Strategy Module
+│   ├── Mempool Scanner (BSC WebSocket)
+│   ├── Front-run Detection & Execution
+│   ├── Sandwich Attack Engine
+│   ├── Dynamic Funding (20% wallet balance)
+│   └── Minimum Balance: 0.0001 BNB init
+│
+├── 📊 Arbitrage Engine
+│   ├── Multi-DEX Price Monitoring
+│   ├── Spread Calculation & Threshold
+│   ├── Atomic Execution (Buy DEX A → Sell DEX B)
+│   └── Gas-Optimized Routing
+│
+├── 🔐 Wallet Management
+│   ├── AES-256-GCM Encrypted Storage
+│   ├── Multi-chain Support (Solana + EVM)
+│   ├── Private Key Import/Export
+│   └── Real-time Balance Tracking
+│
+├── 🛡️ Risk Management
+│   ├── Configurable Slippage (up to 50%)
+│   ├── Auto-sell with Take Profit / Stop Loss
+│   ├── Position Size Limits
+│   └── Gas Strategy (Aggressive/Normal/Low)
+│
+└── 📺 Desktop Application
+    ├── Electron + React Frontend
+    ├── Real-time WebSocket Data Feeds
+    ├── IPC-based Secure Communication
+    └── Cross-platform (Windows/macOS/Linux)
 ```
 
-## Security
+---
 
-- **AES-256-GCM** encryption for all private keys
-- **PBKDF2** key derivation (100,000 iterations, SHA-512)
-- **Auto-lock** after configurable timeout (default: 5 minutes)
-- **Secure memory wipe** on lock (`Buffer.fill(0)`)
-- **Local-only storage** — keys never leave your machine
-- **electron-store** with additional encryption layer
+## ⚙️ Key Parameters
 
-## Configuration
+### 🎯 Sniper Configuration
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `autoExecute` | `true` | Force-execute trades regardless of safety checks |
+| `slippage` | `50%` | Maximum acceptable slippage tolerance |
+| `buyAmount` | `0.01 SOL / 0.01 BNB` | Default buy amount per snipe |
+| `gasStrategy` | `aggressive` | Gas bidding strategy for mempool priority |
+| `autoSell` | `true` | Automatically sell acquired tokens |
+| `takeProfitPercent` | `100%` | Take profit threshold |
+| `stopLossPercent` | `50%` | Stop loss threshold |
+| `maxRetries` | `4` | Maximum retry attempts per transaction |
 
-All settings persist across restarts via `electron-store`:
+### 💰 MEV Configuration
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `fundingPercent` | `20%` | Percentage of wallet balance per trade |
+| `minBalance` | `0.0001 BNB` | Minimum balance to initialize module |
+| `mempoolFilter` | `large_trades` | Filter criteria for mempool scanning |
+| `executionTimeout` | `15s` | Maximum wait time for transaction |
 
-| Setting | Location | Description |
-|:--------|:---------|:------------|
-| RPC URLs | Settings page | Custom RPC endpoints per chain |
-| Auto-lock | Settings page | Wallet lock timeout (1-60 min) |
-| Bot configs | Each bot page | Strategy-specific parameters |
-| Wallet vault | Local encrypted | AES-256 encrypted private keys |
+### 📊 Arbitrage Configuration
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `minSpread` | `0.5%` | Minimum spread to trigger execution |
+| `scanInterval` | `1000ms` | Price polling interval |
+| `maxPositionSize` | `configurable` | Maximum position per arbitrage trade |
 
-## Tech Stack
+---
 
-- **Desktop**: Electron 28+
-- **Frontend**: React 18 + TypeScript + Vite
-- **State**: Zustand
-- **Charts**: TradingView Lightweight Charts
-- **Blockchain**: ethers.js v6, @solana/web3.js
-- **Encryption**: Node.js crypto (AES-256-GCM, PBKDF2)
-- **Packaging**: electron-builder
+## 🔗 Supported Chains & DEXes
 
-## Risk Disclaimer
+| Chain | DEXes | Token Standard |
+|-------|-------|---------------|
+| **Solana** | Jupiter, Raydium | SPL Tokens |
+| **BSC** | PancakeSwap V2/V3 | BEP-20 |
+| **Ethereum** | Uniswap V2/V3 | ERC-20 |
 
-> ⚠️ **This software is for educational and research purposes.**
+---
+
+## 🚀 Quick Start
+
+```
+1. Obtain VQuant Trading Bot installer → authorized channels only
+2. Run the installer (Windows .exe / macOS .dmg)
+3. Launch the application
+4. Import or generate wallet keys
+5. Configure RPC endpoints (Helius/QuickNode recommended)
+6. Set strategy parameters via Settings panel
+7. Enable desired modules (Sniper / MEV / Arbitrage)
+8. Monitor execution via Dashboard
+```
+
+> 📖 See **VCapital_User_Guide.pdf** for detailed setup instructions and configuration guide.
+
+---
+
+## 🛡️ Infrastructure Requirements
+
+| Component | Recommendation |
+|-----------|---------------|
+| **Solana RPC** | Helius / QuickNode (dedicated node) |
+| **BSC RPC** | QuickNode / Ankr (WebSocket enabled) |
+| **Ethereum RPC** | Alchemy / Infura (archive node) |
+| **System** | 8GB+ RAM, stable internet connection |
+| **OS** | Windows 10+, macOS 12+, Linux (Ubuntu 20+) |
+
+> ⚠️ **Important:** Public RPC endpoints are NOT recommended for production trading. Dedicated nodes with low-latency connections are essential for competitive execution.
+
+---
+
+## ⚠️ Risk Disclaimer
+
+> **This software is provided for educational and research purposes only.**
 >
-> - Trading cryptocurrencies involves substantial risk of loss
+> - Cryptocurrency trading involves substantial risk of loss
 > - MEV/Front-running strategies may have legal implications in certain jurisdictions
-> - Always test on testnets before using with real funds
-> - Start with small amounts when trading on mainnet
+> - Past performance is not indicative of future results
+> - Always test with small amounts before scaling
 > - The developers are not responsible for any financial losses
+> - Users must ensure native tokens (SOL/BNB/ETH) exist in wallets; the bot cannot trade from a zero balance
 
-## License
+---
 
-MIT
+## 📦 What's Included
+
+| Item | Description |
+|------|-------------|
+| `README.md` | This documentation |
+| `screenshots/` | Product screenshots (Dashboard, Sniper, MEV, Arbitrage, Charts) |
+| `VCapital_User_Guide.pdf` | Detailed user guide and configuration manual |
+
+> 💡 **Source code is distributed separately under a proprietary license.** Contact us for access and pricing.
+
+---
+
+## 📞 Contact & Licensing
+
+- **GitHub:** [@VQuant68](https://github.com/VQuant68)
+- **License:** Proprietary — All rights reserved
+
+---
+
+*Built with precision by [VQuant](https://github.com/VQuant68) — Professional Quantitative Trading Solutions*
+
+*© 2026 VQuant. All rights reserved.*
