@@ -1,0 +1,26 @@
+productName: VQuant Trading Bot
+appId: com.vquant.trading-bot
+directories:
+  output: dist
+  buildResources: resources
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: resources/icon.png
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: VQuant Trading Bot
+files:
+  - out/**/*
+  - node_modules/**/*
+  - "!node_modules/**/{test,tests,__tests__}/**"
+  - "!node_modules/**/*.{md,ts,map}"
+  - "!**/node_modules/.cache/**"
+npmRebuild: false
+asar: true

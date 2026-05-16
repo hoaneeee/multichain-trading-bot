@@ -1,0 +1,38 @@
+{
+  "name": "vquant-multichain-trading-bot",
+  "version": "1.0.0",
+  "description": "VQuant Multi-Chain Trading Bot — Electron + React + TypeScript",
+  "main": "./out/main/index.js",
+  "author": "VQuant Engineering Team",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "package": "electron-builder --win --config electron-builder.yml",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@electron-toolkit/preload": "^3.0.2",
+    "@electron-toolkit/utils": "^4.0.0",
+    "@solana/web3.js": "^1.95.0",
+    "electron-store": "^8.2.0",
+    "ethers": "^6.13.0",
+    "lightweight-charts": "^4.2.3",
+    "lucide-react": "^0.460.0",
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0",
+    "react-router-dom": "^6.26.0",
+    "zustand": "^4.5.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.6.0",
+    "vite": "^5.4.0"
+  }
+}

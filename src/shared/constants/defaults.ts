@@ -1,0 +1,7 @@
+export const DEFAULT_SLIPPAGE = 0.5
+export const DEFAULT_GAS_LIMIT = 300000
+export const DEFAULT_DEADLINE_MINUTES = 20
+export const DEFAULT_SCAN_INTERVAL_MS = 5000
+export const DEFAULT_MIN_PROFIT_USD = 1.0
+export const DEFAULT_AUTO_LOCK_MINUTES = 5
+export const DEFAULT_MAX_GAS_GWEI = 100
