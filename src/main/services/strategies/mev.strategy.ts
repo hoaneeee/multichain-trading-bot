@@ -301,35 +301,58 @@ export class MEVStrategyEngine {
   }
 
   private async scanLatestBlock(provider: ethers.JsonRpcProvider): Promise<void> {
-    const block = await provider.getBlock('latest', true)
-    if (!block) return
-    if (this.processedBlocks.has(block.number)) return
-    this.processedBlocks.add(block.number)
+    // Use direct RPC call — prefetchedTransactions is empty on many public RPCs
+    // even when includeTxs=true is passed to getBlock()
+    const rawBlock = await provider.send('eth_getBlockByNumber', ['latest', true]) as any
+    if (!rawBlock) return
+
+    const blockNum = parseInt(rawBlock.number, 16)
+    if (this.processedBlocks.has(blockNum)) return
+    this.processedBlocks.add(blockNum)
 
     if (this.processedBlocks.size > 100) {
       const entries = Array.from(this.processedBlocks)
       for (let i = 0; i < 50; i++) this.processedBlocks.delete(entries[i])
     }
 
-    const txs = block.prefetchedTransactions
-    if (!txs || txs.length === 0) return
+    const rawTxs: any[] = rawBlock.transactions || []
+    if (rawTxs.length === 0) return
 
     let swapsFound = 0
 
-    for (const tx of txs) {
-      if (!tx.to || !tx.data || tx.data.length < 10) continue
-      if (!this.knownRouters.has(tx.to.toLowerCase())) continue
+    for (const rawTx of rawTxs) {
+      if (typeof rawTx !== 'object') continue
+      const to: string = rawTx.to || ''
+      const input: string = rawTx.input || rawTx.data || ''
+      if (!to || !input || input.length < 10) continue
+      if (!this.knownRouters.has(to.toLowerCase())) continue
 
-      const selector = tx.data.slice(0, 10)
+      const selector = input.slice(0, 10)
       const swapName = SWAP_SELECTORS[selector]
       if (!swapName) continue
 
       swapsFound++
+
+      // Build minimal tx object with the fields handleSwapTx needs
+      const tx = {
+        hash: rawTx.hash || '',
+        from: rawTx.from || '',
+        to,
+        value: BigInt(rawTx.value || '0x0'),
+        data: input,
+        gasPrice: rawTx.gasPrice ? BigInt(rawTx.gasPrice) : 0n,
+        maxFeePerGas: rawTx.maxFeePerGas ? BigInt(rawTx.maxFeePerGas) : null,
+        maxPriorityFeePerGas: rawTx.maxPriorityFeePerGas ? BigInt(rawTx.maxPriorityFeePerGas) : null,
+        blockNumber: blockNum,
+      } as unknown as ethers.TransactionResponse
+
       this.handleSwapTx(tx, swapName, false)
     }
 
     if (swapsFound > 0) {
-      console.log(`[MEV] Block ${block.number}: ${swapsFound} swap(s) found in ${txs.length} txs`)
+      console.log(`[MEV] Block ${blockNum}: ${swapsFound} swap(s) found in ${rawTxs.length} txs`)
+    } else {
+      console.log(`[MEV] Block ${blockNum}: scanned ${rawTxs.length} txs — no swaps to monitored routers`)
     }
   }
 
@@ -385,7 +408,16 @@ export class MEVStrategyEngine {
     this.status.executionsAttempted++
 
     try {
-      const targetGas = ethers.parseUnits(target.gasPrice, 'gwei')
+      // Use fallback gas if gasPrice is 0 or missing (EIP-1559 txs have no gasPrice)
+      let targetGas: bigint
+      const gp = parseFloat(target.gasPrice)
+      if (gp > 0) {
+        targetGas = ethers.parseUnits(target.gasPrice, 'gwei')
+      } else {
+        const adapter = chainManager.getEVMAdapter(this.config.chainId)
+        const feeData = await adapter?.getProvider()?.getFeeData().catch(() => null)
+        targetGas = feeData?.maxFeePerGas || feeData?.gasPrice || ethers.parseUnits('5', 'gwei')
+      }
       const ourGas = targetGas * BigInt(Math.round(this.config.gasMultiplier * 100)) / 100n
       const gasDiffWei = ourGas - targetGas
       const gasCostEst = Number(ethers.formatEther(gasDiffWei * 200000n))
@@ -430,15 +462,9 @@ export class MEVStrategyEngine {
             gasParams.maxFeePerGas = ourGas * 2n
           }
 
-          // Get expected output for slippage protection (don't accept 0)
-          let minOut = 0n
-          try {
-            const amountsOut = await router.getAmountsOut(buyAmount, [weth, target.tokenOut.address])
-            minOut = (amountsOut[1] as bigint) * 85n / 100n // 15% slippage for fast execution
-          } catch { /* fallback to 0 if quote fails */ }
-
+          // CLOSE-AT-ANY-PRICE: minOut=0 so the front-run buy always executes
           const tx = await router.swapExactETHForTokensSupportingFeeOnTransferTokens(
-            minOut, [weth, target.tokenOut.address], signer.address, deadline,
+            0n, [weth, target.tokenOut.address], signer.address, deadline,
             { value: buyAmount, ...gasParams }
           )
           txHash = tx.hash
@@ -466,7 +492,13 @@ export class MEVStrategyEngine {
       this.history.unshift(result)
       if (this.history.length > 50) this.history.pop()
       this.emitToRenderer(IPC_CHANNELS.MEV.ON_MEV_EXECUTED, result)
-    } catch {}
+    } catch (outerErr: any) {
+      console.error(`[MEV] ❌ Frontrun outer error:`, outerErr.message?.slice(0, 120))
+      const result: MEVResult = { success: false, strategy: 'frontrun', targetTx: target, error: outerErr.message?.slice(0, 200), timestamp: Date.now() }
+      this.history.unshift(result)
+      if (this.history.length > 50) this.history.pop()
+      this.emitToRenderer(IPC_CHANNELS.MEV.ON_MEV_EXECUTED, result)
+    }
   }
 
   /**
@@ -477,7 +509,16 @@ export class MEVStrategyEngine {
     this.status.executionsAttempted++
 
     try {
-      const targetGas = ethers.parseUnits(target.gasPrice, 'gwei')
+      // Handle EIP-1559 txs that have no gasPrice
+      let targetGas: bigint
+      const gp = parseFloat(target.gasPrice)
+      if (gp > 0) {
+        targetGas = ethers.parseUnits(target.gasPrice, 'gwei')
+      } else {
+        const adapter = chainManager.getEVMAdapter(this.config.chainId)
+        const feeData = await adapter?.getProvider()?.getFeeData().catch(() => null)
+        targetGas = feeData?.maxFeePerGas || feeData?.gasPrice || ethers.parseUnits('5', 'gwei')
+      }
       const frontrunGas = targetGas * BigInt(Math.round(this.config.gasMultiplier * 100)) / 100n
       const backrunGas = targetGas * 99n / 100n
 
@@ -519,19 +560,18 @@ export class MEVStrategyEngine {
           const tokenContract = new ethers.Contract(target.tokenOut.address, ERC20_ABI, signer)
           const balanceBefore = (await tokenContract.balanceOf(signer.address)) as bigint
 
-          let minBuyOut = 0n
-          try {
-            const amountsOut = await router.getAmountsOut(buyAmount, [weth, target.tokenOut.address])
-            minBuyOut = (amountsOut[1] as bigint) * 85n / 100n
-          } catch { /* fallback */ }
-
+          // CLOSE-AT-ANY-PRICE: minOut=0 so the sandwich buy always executes
           const buyTx = await router.swapExactETHForTokensSupportingFeeOnTransferTokens(
-            minBuyOut, [weth, target.tokenOut.address], signer.address, deadline,
+            0n, [weth, target.tokenOut.address], signer.address, deadline,
             { value: buyAmount, maxPriorityFeePerGas: frontrunGas, maxFeePerGas: frontrunGas * 2n }
           )
           buyTxHash = buyTx.hash
           console.log(`[MEV] 📤 Sandwich buy sent: ${buyTxHash}`)
-          await buyTx.wait(1)
+          const buyReceipt = await buyTx.wait(1)
+          if (!buyReceipt || buyReceipt.status !== 1) {
+            console.warn(`[MEV] ⚠️ Sandwich buy reverted (${buyTxHash}) — aborting sell`)
+            throw new Error('Sandwich buy reverted')
+          }
 
           try { await new Promise(resolve => setTimeout(resolve, 6000)) } catch {}
 
@@ -543,24 +583,22 @@ export class MEVStrategyEngine {
               this.config.chainId, target.tokenOut.address, dexEntry[1].routerAddress, tokensBought, signer
             )
 
-            let minSellOut = buyAmount * 85n / 100n
-            try {
-              const sellQuote = await router.getAmountsOut(tokensBought, [target.tokenOut.address, weth])
-              const expectedBack = sellQuote[1] as bigint
-              if (expectedBack > 0n) {
-                minSellOut = expectedBack * 85n / 100n
-              }
-            } catch { /* use fallback */ }
-
+            // CLOSE-AT-ANY-PRICE: minOut=0 so the sandwich sell always closes the position
+            const sellDeadline = Math.floor(Date.now() / 1000) + 120 // fresh deadline for sell
             const sellTx = await router.swapExactTokensForETHSupportingFeeOnTransferTokens(
-              tokensBought, minSellOut, [target.tokenOut.address, weth], signer.address, deadline,
+              tokensBought, 0n, [target.tokenOut.address, weth], signer.address, sellDeadline,
               { maxPriorityFeePerGas: backrunGas, maxFeePerGas: backrunGas * 2n }
             )
             sellTxHash = sellTx.hash
             console.log(`[MEV] 📤 Sandwich sell sent: ${sellTxHash}`)
-            await sellTx.wait(1)
-            console.log(`[MEV] ✅ Sandwich complete: buy=${buyTxHash} sell=${sellTxHash}`)
-            executionSucceeded = true
+            const sellReceipt = await sellTx.wait(1)
+            // Only count success if the sell actually confirmed on-chain
+            if (sellReceipt && sellReceipt.status === 1) {
+              console.log(`[MEV] ✅ Sandwich complete: buy=${buyTxHash} sell=${sellTxHash}`)
+              executionSucceeded = true
+            } else {
+              console.warn(`[MEV] ⚠️ Sandwich sell reverted (${sellTxHash}) — tokens still held`)
+            }
           }
         }
       } catch (execErr: any) {
@@ -580,7 +618,13 @@ export class MEVStrategyEngine {
       this.history.unshift(result)
       if (this.history.length > 50) this.history.pop()
       this.emitToRenderer(IPC_CHANNELS.MEV.ON_MEV_EXECUTED, result)
-    } catch {}
+    } catch (outerErr: any) {
+      console.error(`[MEV] ❌ Sandwich outer error:`, outerErr.message?.slice(0, 120))
+      const result: MEVResult = { success: false, strategy: 'sandwich', targetTx: target, error: outerErr.message?.slice(0, 200), timestamp: Date.now() }
+      this.history.unshift(result)
+      if (this.history.length > 50) this.history.pop()
+      this.emitToRenderer(IPC_CHANNELS.MEV.ON_MEV_EXECUTED, result)
+    }
   }
 
 
@@ -702,7 +746,13 @@ export class MEVStrategyEngine {
         try {
           if (tx.data.length >= 138) {
             const data = tx.data.slice(10)
-            const pathLenPos = isETHSwap ? 128 : 192
+            // ABI path layout (hex chars from data.slice(10)):
+            // ETH-input (4 params: amountOutMin, address[], to, deadline):
+            //   path.length at byte 128 = hex offset 256
+            // Token-input (5 params: amountIn, amountOutMin, address[], to, deadline):
+            //   path.length at byte 160 = hex offset 320
+            const ethIsInput = swapName.includes('ETHFor')
+            const pathLenPos = ethIsInput ? 256 : 320
             if (data.length >= pathLenPos + 64) {
               const pathLen = parseInt(data.slice(pathLenPos, pathLenPos + 64), 16)
               if (pathLen >= 2 && pathLen <= 5) {

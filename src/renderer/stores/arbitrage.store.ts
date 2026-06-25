@@ -27,7 +27,7 @@ interface ArbState {
 
 export const useArbStore = create<ArbState>((set, get) => ({
   config: {
-    enabled: false, chainId: 56, dexPair: ['pancakeswap', 'biswap'] as [string, string],
+    enabled: false, chainId: -1, dexPair: ['jupiter', 'raydium'] as [string, string],
     scanInterval: 10000, minProfitPercent: 0.3, minProfitUsd: 1.0,
     autoExecute: false, maxTradeSize: '0.5',
   },

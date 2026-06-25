@@ -16,7 +16,8 @@ import { ChainId } from '@shared/types/chain.types'
 const TOKEN_PROGRAM_ID = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA')
 
 // Jupiter V6 quote API base URL
-const JUPITER_API = 'https://api.jup.ag/swap/v1'
+// Use the keyless FREE tier (lite-api). The paid api.jup.ag returns 429 without an API key.
+const JUPITER_API = 'https://lite-api.jup.ag/swap/v1'
 
 // Common Solana tokens
 const KNOWN_TOKENS: Record<string, { symbol: string; decimals: number }> = {
@@ -170,12 +171,14 @@ export class SolanaAdapter implements IChainAdapter {
     outputMint: string,
     amount: string,
     slippageBps: number = 50,
-    onlyDirectRoutes: boolean = true
+    onlyDirectRoutes: boolean = true,
+    dexes?: string
   ): Promise<JupiterQuote | null> {
-    const MAX_QUOTE_RETRIES = 2
+    const MAX_QUOTE_RETRIES = 4
     for (let i = 0; i < MAX_QUOTE_RETRIES; i++) {
       try {
-        const url = `${JUPITER_API}/quote?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=${slippageBps}&onlyDirectRoutes=${onlyDirectRoutes}`
+        let url = `${JUPITER_API}/quote?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=${slippageBps}&onlyDirectRoutes=${onlyDirectRoutes}`
+        if (dexes) url += `&dexes=${encodeURIComponent(dexes)}`
         const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
         if (!response.ok) {
           const errBody = await response.text().catch(() => 'unknown')
@@ -195,14 +198,29 @@ export class SolanaAdapter implements IChainAdapter {
   /**
    * Get SOL price in USDC via Jupiter
    */
+  private _cachedSolPrice = 150
+  private _lastSolPriceFetch = 0
+
   async getSOLPrice(): Promise<number> {
     const SOL_MINT = 'So11111111111111111111111111111111111111112'
     const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 
     const quote = await this.getJupiterQuote(SOL_MINT, USDC_MINT, String(LAMPORTS_PER_SOL))
-    if (!quote) return 0
+    if (quote) {
+      const price = Number(quote.outAmount) / 1e6
+      if (price > 0) { this._cachedSolPrice = price; this._lastSolPriceFetch = Date.now() }
+      return this._cachedSolPrice
+    }
 
-    return Number(quote.outAmount) / 1e6 // USDC has 6 decimals
+    // Jupiter unavailable — try CoinGecko if cache is stale (> 5 min)
+    if (Date.now() - this._lastSolPriceFetch > 300_000) {
+      try {
+        const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd', { signal: AbortSignal.timeout(3000) })
+        if (res.ok) { const d = await res.json(); const p = d?.solana?.usd; if (p > 0) { this._cachedSolPrice = p; this._lastSolPriceFetch = Date.now() } }
+      } catch {}
+    }
+
+    return this._cachedSolPrice // never returns 0
   }
 
   /**
@@ -217,13 +235,14 @@ export class SolanaAdapter implements IChainAdapter {
     secretKey: Uint8Array,
     useJito: boolean = false,
     priorityFeeLamports?: number,
-    onlyDirectRoutes: boolean = true
+    onlyDirectRoutes: boolean = true,
+    dexes?: string
   ): Promise<{ success: boolean; txHash?: string; error?: string }> {
     if (!this.connection) return { success: false, error: 'Solana not connected' }
 
     try {
       // Step 1: Get quote
-      const quote = await this.getJupiterQuote(inputMint, outputMint, amount, slippageBps, onlyDirectRoutes)
+      const quote = await this.getJupiterQuote(inputMint, outputMint, amount, slippageBps, onlyDirectRoutes, dexes)
       if (!quote) return { success: false, error: 'Jupiter quote failed — no route found' }
 
       console.log(`[Solana] Jupiter quote: ${quote.inAmount} → ${quote.outAmount} (impact: ${quote.priceImpactPct}%)`)
@@ -320,19 +339,39 @@ export class SolanaAdapter implements IChainAdapter {
       // and may still succeed. We report success if tx was sent.
       try {
         const confirmPromise = this.connection.confirmTransaction(txHash, 'confirmed')
-        const timeoutPromise = new Promise<{value: {err: string | null}}>((resolve) =>
-          setTimeout(() => resolve({value: {err: null}}), 45_000)  // 45s timeout, treat as success
+        const timeoutPromise = new Promise<{value: {err: any}}>((resolve) =>
+          setTimeout(() => resolve({value: {err: 'timeout'}}), 45_000)
         )
         const confirmation = await Promise.race([confirmPromise, timeoutPromise])
+        if (confirmation.value.err === 'timeout') {
+          // Timeout — try to check tx status directly
+          try {
+            const txInfo = await this.connection!.getTransaction(txHash, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 })
+            if (txInfo?.meta?.err) {
+              console.warn(`[Solana] ⚠️ Transaction reverted on-chain: ${JSON.stringify(txInfo.meta.err)}`)
+              return { success: false, error: `On-chain error: ${JSON.stringify(txInfo.meta.err).slice(0, 80)}` }
+            }
+            if (txInfo) { console.log(`[Solana] ✅ Jupiter swap confirmed (via recheck): ${txHash}`); return { success: true, txHash } }
+          } catch {}
+          // getTransaction failed or returned nothing — tx status unknown, treat as failure
+          console.warn(`[Solana] ⚠️ Confirmation timeout + recheck failed — treating as failure: ${txHash}`)
+          return { success: false, error: `Confirmation timeout, recheck failed. TX may still land: ${txHash}` }
+        }
         if (confirmation.value.err) {
-          console.warn(`[Solana] ⚠️ Transaction error but was sent: ${JSON.stringify(confirmation.value.err)}`)
-          // Still return success with txHash since tx was broadcasted
-          return { success: true, txHash }
+          console.warn(`[Solana] ❌ Transaction rejected on-chain: ${JSON.stringify(confirmation.value.err)}`)
+          return { success: false, error: `On-chain error: ${JSON.stringify(confirmation.value.err).slice(0, 80)}` }
         }
       } catch (confirmErr: any) {
-        console.warn(`[Solana] Confirmation error (tx may still succeed): ${confirmErr.message?.slice(0, 60)}`)
-        // Transaction was SENT, so we count it as success
-        return { success: true, txHash }
+        // Confirmation threw — status genuinely unknown. Recheck on-chain before deciding.
+        console.warn(`[Solana] Confirmation error, rechecking: ${confirmErr.message?.slice(0, 60)}`)
+        try {
+          const txInfo = await this.connection!.getTransaction(txHash, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 })
+          if (txInfo?.meta?.err) return { success: false, error: `On-chain error: ${JSON.stringify(txInfo.meta.err).slice(0, 80)}` }
+          if (txInfo) return { success: true, txHash }
+        } catch {}
+        // Still unknown — report failure. The caller's retry loop is balance-aware and
+        // will NOT double-buy if this tx actually landed.
+        return { success: false, error: `Confirmation failed, status unknown: ${txHash}` }
       }
 
       console.log(`[Solana] ✅ Jupiter swap confirmed: ${txHash}`)
@@ -384,7 +423,7 @@ export class SolanaAdapter implements IChainAdapter {
           txVersion: 'V0',
           wallet: walletPubkey,
           wrapSol: true,
-          unwrapSol: false,
+          unwrapSol: true, // must be true for sells (Token→SOL) so we get native SOL back
         }),
         signal: AbortSignal.timeout(10000),
       })
@@ -423,8 +462,8 @@ export class SolanaAdapter implements IChainAdapter {
         )
         const confirmation = await Promise.race([confirmPromise, timeoutPromise])
         if (confirmation.value.err) {
-          console.warn(`[Solana] ⚠️ Raydium tx sent but error: ${JSON.stringify(confirmation.value.err)}`)
-          return { success: true, txHash: lastTxHash }
+          console.warn(`[Solana] ⚠️ Raydium tx reverted on-chain: ${JSON.stringify(confirmation.value.err)}`)
+          return { success: false, error: `Raydium tx reverted: ${JSON.stringify(confirmation.value.err).slice(0, 80)}` }
         }
       } catch {
         console.warn(`[Solana] Raydium confirm timeout (tx may still succeed)`)

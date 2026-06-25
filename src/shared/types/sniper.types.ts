@@ -90,6 +90,7 @@ export interface SnipeResult {
   profitLoss?: number
   error?: string
   timestamp: number
+  side?: 'buy' | 'sell'   // distinguishes buy vs sell records in history/Recent Activity
 }
 
 export interface SniperStatus {

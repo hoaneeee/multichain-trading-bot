@@ -147,16 +147,18 @@ export default function Dashboard() {
     })
   }
 
-  // Sniper executed snipes
-  for (const r of (sniper.history || []).slice(0, 5)) {
+  // Sniper executed snipes — show BUY and SELL distinctly
+  for (const r of (sniper.history || []).slice(0, 8)) {
+    const isSell = r.side === 'sell'
     recentTrades.push({
       time: new Date(r.timestamp).toLocaleTimeString(),
       strategy: 'SNIPER',
       pair: `${r.poolEvent?.token0?.symbol || '???'}/${r.poolEvent?.token1?.symbol || '???'}`,
-      side: 'BUY',
+      side: isSell ? 'SELL' : 'BUY',
       amount: r.buyPrice || '—',
-      pnl: r.profitLoss ? `${r.profitLoss > 0 ? '+' : ''}$${r.profitLoss.toFixed(2)}` : '—',
-      status: r.success ? 'CONFIRMED' : 'FAILED',
+      pnl: (typeof r.profitLoss === 'number') ? `${r.profitLoss >= 0 ? '+' : ''}$${r.profitLoss.toFixed(2)}` : '—',
+      // For a sell, status reflects profit/loss; for a buy, confirmed/failed
+      status: isSell ? ((r.profitLoss || 0) >= 0 ? 'PROFIT' : 'LOSS') : (r.success ? 'CONFIRMED' : 'FAILED'),
     })
   }
 
@@ -520,8 +522,10 @@ export default function Dashboard() {
         <div className="glass-card">
           <h3 style={{ marginBottom: '16px' }}>📈 P&L Summary</h3>
           {(() => {
+            // A trade is COUNTED only when CLOSED (a sell). A win = realized profit > 0.
+            // Buy records (side !== 'sell') are entries, not closed trades — excluded from win-rate.
             const allTrades = [
-              ...(sniper.history || []).map(r => ({ profit: r.profitLoss || 0, success: r.success, strategy: 'Sniper' })),
+              ...(sniper.history || []).filter(r => r.side === 'sell').map(r => ({ profit: r.profitLoss || 0, success: (r.profitLoss || 0) > 0, strategy: 'Sniper' })),
               ...(mev.history || []).map(r => ({ profit: r.success ? (r.actualProfit || 0) : -(r.actualGasCost || 0), success: r.success, strategy: 'MEV' })),
             ]
             const totalProfit = allTrades.reduce((sum, t) => sum + t.profit, 0)

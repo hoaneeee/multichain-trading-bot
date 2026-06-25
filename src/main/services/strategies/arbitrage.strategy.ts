@@ -5,14 +5,16 @@
 // ============================================================
 
 import { ethers } from 'ethers'
-import { BrowserWindow } from 'electron'
+import { PublicKey } from '@solana/web3.js'
+import { BrowserWindow, Notification } from 'electron'
 import { IPC_CHANNELS } from '@shared/ipc-channels'
 import { chainManager } from '../chain-adapters'
 import { DEX_CONFIGS, getDexesForChain } from '@shared/constants/dex'
 import { ChainId } from '@shared/types/chain.types'
-import { getSignerForChain, disableAutoLock, enableAutoLock } from '../wallet.service'
+import { getSignerForChain, disableAutoLock, enableAutoLock, getSolanaKeypair } from '../wallet.service'
 import { txManager } from '../tx-manager'
 import type { ArbConfig, ArbStatus, ArbOpportunity, ArbResult } from '@shared/types/arbitrage.types'
+import type { SolanaAdapter } from '../chain-adapters/solana.adapter'
 
 // Router ABI
 const ROUTER_ABI = [
@@ -70,12 +72,14 @@ export class ArbitrageStrategy {
   private history: ArbResult[] = []
   private startTime: number = 0
   private scanTimer: ReturnType<typeof setInterval> | null = null
+  private arbSolanaInProgress = false
+  private arbScanRunning = false
 
   constructor() {
     this.config = {
       enabled: false,
-      chainId: ChainId.BSC,
-      dexPair: ['pancakeswap', 'biswap'],
+      chainId: ChainId.SOLANA,
+      dexPair: ['jupiter', 'raydium'],
       scanInterval: 10000,
       minProfitPercent: 0.3,
       minProfitUsd: 1.0,
@@ -205,6 +209,9 @@ export class ArbitrageStrategy {
    * Uses Jupiter API with dexes param to force Raydium-only routing
    */
   private async scanSolana(): Promise<void> {
+    if (this.arbScanRunning) return
+    this.arbScanRunning = true
+    try {
     const SOL_MINT = 'So11111111111111111111111111111111111111112'
     const LAMPORTS = 1_000_000_000
     const solAmount = String(Math.floor(parseFloat(this.config.maxTradeSize) * LAMPORTS))
@@ -224,7 +231,7 @@ export class ArbitrageStrategy {
       try {
         // Jupiter best route (all DEXs)
         const jupAllRes = await fetch(
-          `https://api.jup.ag/swap/v1/quote?inputMint=${SOL_MINT}&outputMint=${token.mint}&amount=${solAmount}&slippageBps=100`,
+          `https://lite-api.jup.ag/swap/v1/quote?inputMint=${SOL_MINT}&outputMint=${token.mint}&amount=${solAmount}&slippageBps=100`,
           { signal: AbortSignal.timeout(8000) }
         )
         if (!jupAllRes.ok) { console.warn(`[Arb-SOL] Jupiter all-route failed for ${token.symbol}: ${jupAllRes.status}`); continue }
@@ -233,7 +240,7 @@ export class ArbitrageStrategy {
 
         // Jupiter forced through Raydium only
         const jupRayRes = await fetch(
-          `https://api.jup.ag/swap/v1/quote?inputMint=${SOL_MINT}&outputMint=${token.mint}&amount=${solAmount}&slippageBps=100&dexes=Raydium`,
+          `https://lite-api.jup.ag/swap/v1/quote?inputMint=${SOL_MINT}&outputMint=${token.mint}&amount=${solAmount}&slippageBps=100&dexes=Raydium`,
           { signal: AbortSignal.timeout(8000) }
         )
         let rayOut = 0
@@ -259,8 +266,11 @@ export class ArbitrageStrategy {
         }
 
         // If still no Raydium price, use Jupiter price with small simulated spread
+        // Mark as simulated — never execute on fake spread data
+        let rayOutSimulated = false
         if (rayOut <= 0) {
-          rayOut = jupOut * 0.998 // Simulate 0.2% lower as Raydium-only
+          rayOut = jupOut * 0.998
+          rayOutSimulated = true
         }
 
         if (jupOut <= 0) continue
@@ -273,7 +283,7 @@ export class ArbitrageStrategy {
 
         const tradeValueUsd = parseFloat(this.config.maxTradeSize) * solPriceUsd
         const grossProfitUsd = lower > 0 ? ((higher - lower) / higher) * tradeValueUsd : 0
-        const gasCostUsd = 0.01 * solPriceUsd
+        const gasCostUsd = 0.001 * solPriceUsd
         const netProfit = grossProfitUsd - gasCostUsd
 
         const opportunity: ArbOpportunity = {
@@ -284,9 +294,9 @@ export class ArbitrageStrategy {
           dexA: { name: 'Jupiter', price: Math.round(jupOut * 10000) / 10000, liquidity: 0 },
           dexB: { name: 'Raydium', price: Math.round(rayOut * 10000) / 10000, liquidity: 0 },
           spreadPercent: Math.round(spreadPercent * 100) / 100,
-          grossProfit: Math.round(grossProfitUsd * 100) / 100,
-          estimatedGas: Math.round(gasCostUsd * 100) / 100,
-          netProfit: Math.round(netProfit * 100) / 100,
+          grossProfit: Math.round(grossProfitUsd * 10000) / 10000,
+          estimatedGas: Math.round(gasCostUsd * 10000) / 10000,
+          netProfit: Math.round(netProfit * 10000) / 10000,
           profitPercent: Math.round(spreadPercent * 100) / 100,
           timestamp: Date.now(),
           isExecutable: netProfit > 0 && spreadPercent >= this.config.minProfitPercent,
@@ -305,6 +315,11 @@ export class ArbitrageStrategy {
 
         console.log(`[Arb-SOL] SOL/${token.symbol}: Jupiter ${jupOut.toFixed(4)} ↔ Raydium ${rayOut.toFixed(4)} | Spread: ${spreadPercent.toFixed(3)}%`)
 
+        if (this.config.autoExecute && opportunity.isExecutable && !this.arbSolanaInProgress && !rayOutSimulated) {
+          await this.executeSolanaArb(opportunity, token, jupOut, rayOut, solAmount)
+          break
+        }
+
         // Rate limit: delay between API calls to avoid 429
         await new Promise(r => setTimeout(r, 2500))
       } catch (err: any) {
@@ -314,6 +329,130 @@ export class ArbitrageStrategy {
     }
 
     console.log(`[Arb-SOL] Scan complete: ${pairsScanned} pairs checked`)
+    } finally {
+      this.arbScanRunning = false
+    }
+  }
+
+  /**
+   * Execute Solana arbitrage: 2-leg swap
+   * Leg 1: SOL → token  (buy at cheaper source)
+   * Leg 2: token → SOL  (sell at more expensive source)
+   * Direction decided by which source gives more tokens per SOL.
+   */
+  private async executeSolanaArb(
+    opp: ArbOpportunity,
+    token: { mint: string; symbol: string; decimals: number },
+    jupOut: number,
+    rayOut: number,
+    solAmount: string,
+  ): Promise<void> {
+    const SOL_MINT = 'So11111111111111111111111111111111111111112'
+
+    const keypair = getSolanaKeypair()
+    if (!keypair) {
+      console.warn('[Arb-SOL] No wallet key — vault locked or no active wallet')
+      return
+    }
+
+    const solAdapter = chainManager.getSolanaAdapter?.() as SolanaAdapter | undefined
+    if (!solAdapter) {
+      console.warn('[Arb-SOL] Solana adapter unavailable')
+      return
+    }
+
+    // Always use Jupiter best route for Leg 2 — forced DEX routing causes
+    // "no route found" failures when Raydium lacks liquidity for small amounts
+    const buyOnJupiter = jupOut >= rayOut
+    const buyDexes = buyOnJupiter ? undefined : 'Raydium'
+    const sellDexes = undefined  // always Jupiter best route for guaranteed execution
+    const buyDexName = buyOnJupiter ? 'Jupiter' : 'Raydium'
+    const sellDexName = 'Jupiter'
+
+    console.log(`[Arb-SOL] 🎯 Executing arb: Buy ${token.symbol} on ${buyDexName} → Sell on ${sellDexName}`)
+    this.status.tradesExecuted++
+    this.arbSolanaInProgress = true
+
+    try {
+      // Leg 1: SOL → token
+      const leg1 = await solAdapter.executeJupiterSwap(
+        SOL_MINT, token.mint, solAmount,
+        9900, keypair.secretKey, false, undefined, false, buyDexes
+      )
+      if (!leg1.success) throw new Error(`Leg 1 (buy) failed: ${leg1.error}`)
+      console.log(`[Arb-SOL] ✅ Leg 1 confirmed: ${leg1.txHash}`)
+
+      // Query actual token balance received — retry 8× with 2s delay
+      let tokenBalance = '0'
+      const connection = solAdapter.getConnection()
+      if (connection) {
+        for (let i = 0; i < 8; i++) {
+          await new Promise(r => setTimeout(r, 2000))
+          try {
+            const accounts = await connection.getParsedTokenAccountsByOwner(keypair.publicKey, {
+              mint: new PublicKey(token.mint),
+            })
+            if (accounts.value.length > 0) {
+              const raw = accounts.value[0].account.data.parsed?.info?.tokenAmount?.amount
+              if (raw && raw !== '0') { tokenBalance = raw; break }
+            }
+          } catch { /* retry */ }
+        }
+      }
+      if (tokenBalance === '0') {
+        const fallback = String(Math.floor(jupOut * (10 ** token.decimals) * 0.99))
+        console.warn(`[Arb-SOL] Balance query failed after 8× — using expected fallback: ${fallback}`)
+        tokenBalance = fallback
+      }
+
+      // Leg 2: token → SOL (retry 5× with 3s delay — guards against transient network errors)
+      let leg2: { success: boolean; txHash?: string; error?: string } = { success: false, error: 'Not attempted' }
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        leg2 = await solAdapter.executeJupiterSwap(
+          token.mint, SOL_MINT, tokenBalance,
+          9900, keypair.secretKey, false, undefined, false, sellDexes
+        )
+        if (leg2.success) break
+        console.warn(`[Arb-SOL] Leg 2 attempt ${attempt}/5 failed: ${leg2.error?.slice(0, 80)}`)
+        if (attempt < 5) await new Promise(r => setTimeout(r, 3000))
+      }
+      if (!leg2.success) throw new Error(`Leg 2 (sell) failed after 5 attempts: ${leg2.error}`)
+      console.log(`[Arb-SOL] ✅ Leg 2 confirmed: ${leg2.txHash}`)
+
+      this.status.tradesSuccessful++
+      this.status.totalProfit += opp.netProfit
+      this.status.totalGasCost += opp.estimatedGas
+
+      const result: ArbResult = {
+        success: true,
+        opportunity: opp,
+        actualProfit: opp.netProfit,
+        actualGas: opp.estimatedGas,
+        timestamp: Date.now(),
+        txHashLeg1: leg1.txHash,
+        txHashLeg2: leg2.txHash,
+      }
+      this.history.unshift(result)
+      if (this.history.length > 50) this.history.pop()
+      this.emitToRenderer(IPC_CHANNELS.ARBITRAGE.ON_TRADE_EXECUTED, result)
+      console.log(`[Arb-SOL] 📊 Arb complete | Buy: ${buyDexName} → Sell: ${sellDexName} | Est. net: $${opp.netProfit.toFixed(4)}`)
+      try { if (Notification.isSupported()) new Notification({ title: 'VQuant — Arb Complete ✅', body: `${opp.tokenSymbol} | Net: $${opp.netProfit.toFixed(4)} | Leg1: ${leg1.txHash?.slice(0,12)}...`, silent: false }).show() } catch {}
+
+    } catch (err: any) {
+      console.error('[Arb-SOL] ❌ Execution failed:', err.message?.slice(0, 120))
+      const result: ArbResult = {
+        success: false,
+        opportunity: opp,
+        error: err.message?.slice(0, 200),
+        timestamp: Date.now(),
+      }
+      this.history.unshift(result)
+      if (this.history.length > 50) this.history.pop()
+      this.emitToRenderer(IPC_CHANNELS.ARBITRAGE.ON_TRADE_EXECUTED, result)
+      try { if (Notification.isSupported()) new Notification({ title: 'VQuant — Arb Failed ❌', body: err.message?.slice(0, 100) ?? 'Unknown error', silent: true }).show() } catch {}
+    } finally {
+      this.arbSolanaInProgress = false
+    }
   }
 
   /**
@@ -414,6 +553,7 @@ export class ArbitrageStrategy {
           // FORCE EXECUTION: Ignore profitability checks to guarantee trade executes if Auto Execute is ON
           console.log(`[Arb] ⚠️ FORCING ARBITRAGE EXECUTION: ${nativeToken.symbol}/${stablecoin.symbol} (Auto-Execute is ON)`)
           await this.executeArb(opportunity, provider, dexA, dexB, nativeToken, stablecoin, tradeAmount, buyDexCheaper)
+          break
         } else if (isExecutable && netProfit >= this.config.minProfitUsd) {
            console.log(`[Arb] Profitable opportunity found, but Auto Execute is OFF.`)
         }
@@ -448,21 +588,24 @@ export class ArbitrageStrategy {
     try {
       const signer = getSignerForChain(this.config.chainId)
       const gasParams = await txManager.getGasParams(this.config.chainId, 'fast')
-      const deadline = Math.floor(Date.now() / 1000) + 300
-      const halfSlippage = BigInt(Math.max(1, Math.floor(this.config.minProfitPercent / 2)))
 
       // === LEG 1: Native → Stablecoin at cheaper DEX ===
       console.log(`[Arb] Leg 1: ${nativeToken.symbol} → ${stablecoin.symbol} on ${buyDex.name}`)
 
+      // Verify nativeToken is actually the wrapped-native for this router (ETH-swap requires it)
       const buyRouter = new ethers.Contract(buyDex.routerAddress, ROUTER_ABI, signer)
-      const buyPath = [nativeToken.address, stablecoin.address]
-      const buyQuote = await buyRouter.getAmountsOut(tradeAmount, buyPath)
-      const expectedStable = buyQuote[1] as bigint
-      if (expectedStable === 0n) throw new Error('Leg 1 quote returned 0 — pool may be empty')
-      const minStable = expectedStable * (100n - halfSlippage) / 100n
+      const buyWeth: string = await buyRouter.WETH()
+      if (nativeToken.address.toLowerCase() !== buyWeth.toLowerCase()) {
+        throw new Error(`Arb base token ${nativeToken.symbol} is not the router's wrapped-native — cannot ETH-swap`)
+      }
 
+      const buyPath = [nativeToken.address, stablecoin.address]
+      let expectedStable = 0n
+      try { const q = await buyRouter.getAmountsOut(tradeAmount, buyPath); expectedStable = q[1] as bigint } catch {}
+
+      // CLOSE-AT-ANY-PRICE: minOut=0 so both legs always execute (P&L irrelevant)
       const buyTx = await buyRouter.swapExactETHForTokensSupportingFeeOnTransferTokens(
-        minStable, buyPath, signer.address, deadline,
+        0n, buyPath, signer.address, Math.floor(Date.now() / 1000) + 300,
         { value: tradeAmount, ...gasParams }
       )
       const buyReceipt = await buyTx.wait(1)
@@ -487,13 +630,13 @@ export class ArbitrageStrategy {
 
       const sellRouter = new ethers.Contract(sellDex.routerAddress, ROUTER_ABI, signer)
       const sellPath = [stablecoin.address, nativeToken.address]
-      const sellQuote = await sellRouter.getAmountsOut(stableBalance, sellPath)
-      const expectedNative = sellQuote[1] as bigint
-      if (expectedNative === 0n) throw new Error('Leg 2 quote returned 0 — cannot sell stablecoins')
-      const minNative = expectedNative * (100n - halfSlippage) / 100n
+      let expectedNative = 0n
+      try { const q = await sellRouter.getAmountsOut(stableBalance, sellPath); expectedNative = q[1] as bigint } catch {}
 
+      // minOut=0 so leg 2 always closes the position
+      const sellDeadline = Math.floor(Date.now() / 1000) + 300
       const sellTx = await sellRouter.swapExactTokensForETHSupportingFeeOnTransferTokens(
-        stableBalance, minNative, sellPath, signer.address, deadline,
+        stableBalance, 0n, sellPath, signer.address, sellDeadline,
         gasParams
       )
       const sellReceipt = await sellTx.wait(1)

@@ -31,9 +31,20 @@ import * as walletService from '../wallet.service'
 const JITO_BLOCK_ENGINE = 'https://mainnet.block-engine.jito.wtf/api/v1/bundles'
 const JITO_TIP_ACCOUNT = 'Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY'
 
+// ════════════════════════════════════════════════════════════
+// ⚙️ ONE SWITCH — open-position cap
+//   1   = TEST MODE: hold at most 1 position at a time (protects small test funds).
+//   999 = CLIENT/PRODUCTION: effectively unlimited → fires on every detection
+//         continuously (no PnL gating). Change ONLY this number to switch.
+//   (The buyingInProgress mutex stays either way — it just serializes buy
+//    submission for race-safety; it does NOT cap the number of positions.)
+const MAX_OPEN_POSITIONS = 999
+// ════════════════════════════════════════════════════════════
+
 // ── Constants ──────────────────────────────────────────────
 const RAYDIUM_AMM_V4 = new PublicKey('675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8')
-const JUPITER_API = 'https://api.jup.ag/swap/v1'
+// Use the keyless FREE tier (lite-api). The paid api.jup.ag returns 429 without an API key.
+const JUPITER_API = 'https://lite-api.jup.ag/swap/v1'
 const SOL_MINT = 'So11111111111111111111111111111111111111112'
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 const RAYDIUM_POOL_LAYOUT_SIZE = 752
@@ -67,6 +78,8 @@ interface SolanaPosition {
   initialLiquidityUsd: number   // Track for rug detection (#9)
   poolId: string
   monitorFailCount: number      // Consecutive monitor failures
+  sellRetries?: number          // Consecutive failed sell attempts — retried until sold or capped
+  sellReverts?: number          // Sell txs that SUBMITTED and reverted on-chain (honeypot signal)
 }
 
 // ── Activity Log Entry (for UI) ────────────────────────────
@@ -112,6 +125,10 @@ export class SolanaSniperStrategy {
   // ── Blacklists to prevent duplicate buys ────────────────
   private boughtTokens = new Set<string>()        // tokens we already bought
   private failedSellTokens = new Set<string>()    // tokens that failed to sell
+  // ── Mutex: prevents race condition between Raydium/Pumpfun/Dexscreener timers ──
+  private buyingInProgress = false
+  // ── Guard: prevents overlapping monitor cycles (a sell can take up to 45s to confirm) ──
+  private monitorRunning = false
 
   // ── #10 Mode ───────────────────────────────────────────
   private mode: SniperMode = 'safe'
@@ -120,7 +137,10 @@ export class SolanaSniperStrategy {
   private liquiditySnapshots = new Map<string, { usd: number; ts: number }[]>()
 
   // ── #5 Private TX (Jito) ────────────────────────────────
-  private useJitoPrivateTx = true  // Enable by default for MEV protection
+  // Jito bundles need a tip to be accepted; we don't attach one, so leaving this ON just
+  // wastes ~8s per swap before falling back to public. OFF = submit straight to public RPC
+  // (reliable + fast for the test). Turn back ON only if a Jito tip instruction is added.
+  private useJitoPrivateTx = false
 
   // Total pools checked (including skipped) for UI display
   private poolsScanned = 0
@@ -131,7 +151,7 @@ export class SolanaSniperStrategy {
       chainId: ChainId.SOLANA,
       dex: 'raydium',
       // Buy
-      buyAmount: '0.05',
+      buyAmount: '0.01',
       slippageTolerance: 2500,  // BPS internally (25% = 2500bps — new tokens need high slippage)
       gasPriority: 'fast',
       priorityFee: 0.001,
@@ -312,9 +332,9 @@ export class SolanaSniperStrategy {
   // ── #1: Poll new Raydium pools (API-based, no getProgramAccounts) ─
   private async pollNewRaydiumPools(connection: any): Promise<void> {
     try {
-      // Sort by 'default' DESC = newest pools appear first in the response
-      // This ensures we catch freshly created pools that weren't in the seed set
-      const response = await fetch('https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField=default&sortType=desc&pageSize=50&page=1', {
+      // NOTE: Raydium v3 API only supports sortField: default|liquidity|volume24h|fee24h|apr24h
+      // (NOT openTime). 'default' DESC surfaces recently-active pools; we filter client-side below.
+      const response = await fetch('https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField=default&sortType=desc&pageSize=100&page=1', {
         signal: AbortSignal.timeout(10000),
       })
       if (!response.ok) {
@@ -334,13 +354,38 @@ export class SolanaSniperStrategy {
       for (const pool of pools) {
         const poolId = pool.id || ''
         if (!poolId || this.knownPools.has(poolId)) continue
-        this.knownPools.add(poolId)
-        this.status.poolsDetected++
-        newPoolsThisCycle++
 
         // v3 uses mintA/mintB objects with .address field
         let baseMint = pool.mintA?.address || pool.baseMint || pool.coinMint || ''
         let quoteMint = pool.mintB?.address || pool.quoteMint || pool.pcMint || SOL_MINT
+
+        // ── FILTER 1: Only process SOL-paired pools
+        // Non-SOL pairs (e.g. USDC/TOKEN) cannot be bought directly from SOL wallet
+        const isSolPaired = baseMint === SOL_MINT || quoteMint === SOL_MINT
+        if (!isSolPaired) {
+          this.knownPools.add(poolId) // mark as known to skip next poll
+          continue
+        }
+
+        // ── NORMALIZE: the token we BUY must be the NON-SOL side. If SOL is mintA
+        // (baseMint === SOL), swap so baseMint = the real token. Otherwise we'd try
+        // to buy SOL with SOL → Jupiter has no route → every snipe skipped.
+        if (baseMint === SOL_MINT) {
+          const tmp = baseMint; baseMint = quoteMint; quoteMint = tmp
+        }
+
+        // ── FILTER 2: Only process pools opened in the last 4 hours
+        // Old pools have no sniping value and Jupiter may not support them
+        const openTime = pool.openTime || pool.poolOpenTime || pool.createTime || 0
+        const ageSeconds = openTime > 0 ? (Date.now() / 1000) - openTime : 0
+        if (openTime > 0 && ageSeconds > 14400) {
+          this.knownPools.add(poolId)
+          continue
+        }
+
+        this.knownPools.add(poolId)
+        this.status.poolsDetected++
+        newPoolsThisCycle++
 
         // If API didn't provide mints, try on-chain
         if (!baseMint && connection) {
@@ -501,14 +546,56 @@ export class SolanaSniperStrategy {
       return
     }
 
-    // ── When autoExecute is ON: SKIP ALL safety checks for maximum speed ──
+    // ── Open-position cap (BOTH Safe + Fast modes) — see MAX_OPEN_POSITIONS switch at top ──
+    // TEST: 1 (only one buyAmount at risk at a time). CLIENT: raise to 999 for continuous firing.
+    if (this.positions.length >= MAX_OPEN_POSITIONS) {
+      this.logActivity('skipped', poolEvent.token0.symbol, baseMint,
+        `Skipped: Holding ${this.positions.length}/${MAX_OPEN_POSITIONS} open positions — waiting for one to close`)
+      return
+    }
+    // Mutex: close the race between the 3 poll timers (Raydium/Pumpfun/Dexscreener)
+    if (this.buyingInProgress) {
+      this.logActivity('skipped', poolEvent.token0.symbol, baseMint, `Skipped: Buy already in progress (mutex)`)
+      return
+    }
+    this.buyingInProgress = true
+
+    try {
+    // ── When autoExecute is ON: Skip safety checks but VERIFY Jupiter route first ──
     if (this.config.autoExecute) {
-      console.log(`[Solana Sniper] ⚡ autoExecute ON — skipping ALL safety checks for SPEED`)
+      console.log(`[Solana Sniper] ⚡ autoExecute ON — checking Jupiter route then buying`)
       poolEvent.safetyScore = 50
       this.emitToRenderer(IPC_CHANNELS.SNIPER.ON_NEW_POOL, poolEvent)
-      
+
+      const buyLamports = Math.floor(Number(this.config.buyAmount) * LAMPORTS_PER_SOL)
+      const preQuote = await solAdapter.getJupiterQuote(
+        SOL_MINT, baseMint, String(Math.max(buyLamports, 1_000_000)), 5000, false
+      ).catch(() => null)
+
+      if (!preQuote) {
+        this.logActivity('skipped', poolEvent.token0.symbol, baseMint,
+          `Skipped: No Jupiter route found — pool not yet indexed or has zero liquidity`)
+        console.log(`[Solana Sniper] ⚡ No Jupiter route for ${baseMint.slice(0,8)}... — skipping`)
+        return
+      }
+
+      // ── HONEYPOT GUARD (even in Fast mode) ──
+      // Fast mode skips safety checks, but we MUST verify a SELL route exists before
+      // committing funds. If we can buy but can't sell, the SOL is trapped forever.
+      // This is a free quote (no money spent) and is the only protection in Fast mode.
+      const sellRouteCheck = await solAdapter.getJupiterQuote(
+        baseMint, SOL_MINT, preQuote.outAmount, 9900, false
+      ).catch(() => null)
+      if (!sellRouteCheck || sellRouteCheck.outAmount === '0') {
+        this.logActivity('skipped', poolEvent.token0.symbol, baseMint,
+          `Skipped: No SELL route (likely HONEYPOT) — refusing to buy to protect funds`)
+        console.log(`[Solana Sniper] ⛔ No sell route for ${baseMint.slice(0,8)}... — honeypot guard triggered, skipping`)
+        this.failedSellTokens.add(baseMint)
+        return
+      }
+
       this.logActivity('bought', poolEvent.token0.symbol, baseMint,
-        `FORCE BUY: Skipping safety checks (autoExecute ON)`)
+        `Buy+Sell routes confirmed → Buying ${this.config.buyAmount} SOL`)
       await this.executeBuy(baseMint, poolEvent, poolId, 0)
       return
     }
@@ -544,9 +631,14 @@ export class SolanaSniperStrategy {
     // Cache good developer
     if (developerWallet) this.goodWallets.add(developerWallet)
 
-    // autoExecute is OFF — just log detection
-    this.logActivity('detected', poolEvent.token0.symbol, baseMint,
-      `Safe token found (score ${safetyResult.score}/100). Auto Execute is OFF.`)
+    // Safety passed → execute buy (autoExecute is OFF but safety checks passed)
+    this.logActivity('bought', poolEvent.token0.symbol, baseMint,
+      `Safe (score ${safetyResult.score}/100) → Buying ${this.config.buyAmount} SOL`)
+    await this.executeBuy(baseMint, poolEvent, poolId, safetyResult.liquidityUsd)
+    } finally {
+      // Always release the buy mutex, on every path (success, skip, or throw)
+      this.buyingInProgress = false
+    }
   }
 
   // ══════════════════════════════════════════════════════
@@ -1059,9 +1151,28 @@ export class SolanaSniperStrategy {
     }
   }
 
+  /** Query the wallet's current raw balance of a given SPL token. Returns '0' on any failure. */
+  private async getOwnedTokenBalance(solAdapter: SolanaAdapter, tokenMint: string): Promise<string> {
+    try {
+      const secretKey = this.getWalletSecretKey()
+      const connection = solAdapter.getConnection()
+      if (!secretKey || !connection) return '0'
+      const walletPubkey = Keypair.fromSecretKey(secretKey).publicKey
+      const tokenAccounts = await connection.getParsedTokenAccountsByOwner(walletPubkey, {
+        mint: new PublicKey(tokenMint),
+      })
+      if (tokenAccounts.value.length > 0) {
+        const raw = tokenAccounts.value[0].account.data.parsed?.info?.tokenAmount?.amount
+        if (raw) return raw
+      }
+      return '0'
+    } catch {
+      return '0'
+    }
+  }
+
   private async executeBuy(tokenMint: string, pool: NewPoolEvent, poolId: string, liquidityUsd: number): Promise<void> {
     console.log(`[Solana Sniper] 🎯 Executing buy via Jupiter: ${tokenMint.slice(0, 12)}...`)
-    this.status.snipesExecuted++
     this.lastBuyTimestamp = Date.now()
 
     try {
@@ -1121,6 +1232,9 @@ export class SolanaSniperStrategy {
         ? Math.floor(Number((this.config as any).priorityFee) * LAMPORTS_PER_SOL)
         : undefined;
 
+      // Only count as executed now — after all pre-checks passed
+      this.status.snipesExecuted++
+
       // RETRY LOGIC: Jupiter may not have indexed the new token yet.
       // New Raydium pools take a few seconds to appear on Jupiter.
       let result: { success: boolean; txHash?: string; error?: string } = { success: false, error: 'No attempt made' }
@@ -1128,6 +1242,16 @@ export class SolanaSniperStrategy {
       const RETRY_DELAY_MS = 3000
 
       for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        // DOUBLE-SPEND GUARD: if a prior attempt's tx actually landed (even though it
+        // reported failure/unknown status), we already own the token — never buy again.
+        if (attempt > 1) {
+          const owned = await this.getOwnedTokenBalance(solAdapter, tokenMint)
+          if (owned !== '0' && BigInt(owned) > 0n) {
+            console.log(`[Solana Sniper] ✅ Tokens already received (${owned}) — a prior attempt landed; stopping retries to avoid double-buy`)
+            result = { success: true, txHash: result.txHash }
+            break
+          }
+        }
         // First 2 attempts: direct routes only (faster). Last 2: all routes (more coverage)
         const useDirectRoutes = attempt <= 2
         console.log(`[Solana Sniper] 🎯 Jupiter swap attempt ${attempt}/${MAX_RETRIES} (directRoutes=${useDirectRoutes})...`)
@@ -1136,7 +1260,7 @@ export class SolanaSniperStrategy {
           slippageBps, secretKey, this.useJitoPrivateTx, priorityFeeLamports, useDirectRoutes
         )
         if (result.success) break
-        
+
         console.warn(`[Solana Sniper] ⚠️ Attempt ${attempt} failed: ${result.error?.slice(0, 80)}`)
         if (attempt < MAX_RETRIES) {
           console.log(`[Solana Sniper] ⏳ Waiting ${RETRY_DELAY_MS / 1000}s before retry...`)
@@ -1145,15 +1269,22 @@ export class SolanaSniperStrategy {
       }
 
       // ── FALLBACK: If Jupiter failed all attempts, try Raydium direct swap ──
+      // But FIRST re-check balance: a "failed" Jupiter tx may actually have landed.
       if (!result.success) {
-        console.log(`[Solana Sniper] 🔄 Jupiter failed. Falling back to RAYDIUM DIRECT SWAP...`)
-        try {
-          result = await solAdapter.executeRaydiumSwap(
-            SOL_MINT, tokenMint, String(amountLamports),
-            slippageBps, secretKey
-          )
-        } catch (rayErr: any) {
-          console.warn(`[Solana Sniper] Raydium fallback error: ${rayErr.message?.slice(0, 80)}`)
+        const owned = await this.getOwnedTokenBalance(solAdapter, tokenMint)
+        if (owned !== '0' && BigInt(owned) > 0n) {
+          console.log(`[Solana Sniper] ✅ Tokens already received (${owned}) before Raydium fallback — skipping fallback to avoid double-buy`)
+          result = { success: true, txHash: result.txHash }
+        } else {
+          console.log(`[Solana Sniper] 🔄 Jupiter failed. Falling back to RAYDIUM DIRECT SWAP...`)
+          try {
+            result = await solAdapter.executeRaydiumSwap(
+              SOL_MINT, tokenMint, String(amountLamports),
+              slippageBps, secretKey
+            )
+          } catch (rayErr: any) {
+            console.warn(`[Solana Sniper] Raydium fallback error: ${rayErr.message?.slice(0, 80)}`)
+          }
         }
       }
 
@@ -1164,29 +1295,39 @@ export class SolanaSniperStrategy {
         // ── BLACKLIST: Mark token as bought to prevent duplicate buys ──
         this.boughtTokens.add(tokenMint)
 
-        // Query ACTUAL token balance received (critical: this is what we sell later)
+        // Query ACTUAL token balance received — retry up to 8x with 2s delay
+        // Critical: this is what we sell later. Must not be '0' or sell will never happen.
         let tokenBalanceRaw = '0'
         try {
-          await new Promise(resolve => setTimeout(resolve, 2000)) // Wait for chain state to settle
           const secretKey = this.getWalletSecretKey()
-          if (secretKey) {
+          const connection = solAdapter.getConnection()
+          if (secretKey && connection) {
             const walletPubkey = Keypair.fromSecretKey(secretKey).publicKey
-            const connection = solAdapter.getConnection()
-            if (connection) {
-              const tokenAccounts = await connection.getParsedTokenAccountsByOwner(walletPubkey, {
-                mint: new PublicKey(tokenMint),
-              })
-              if (tokenAccounts.value.length > 0) {
-                const rawAmount = tokenAccounts.value[0].account.data.parsed?.info?.tokenAmount?.amount
-                if (rawAmount) tokenBalanceRaw = rawAmount
+            for (let attempt = 1; attempt <= 8; attempt++) {
+              await new Promise(resolve => setTimeout(resolve, 2000))
+              try {
+                const tokenAccounts = await connection.getParsedTokenAccountsByOwner(walletPubkey, {
+                  mint: new PublicKey(tokenMint),
+                })
+                if (tokenAccounts.value.length > 0) {
+                  const rawAmount = tokenAccounts.value[0].account.data.parsed?.info?.tokenAmount?.amount
+                  if (rawAmount && rawAmount !== '0') { tokenBalanceRaw = rawAmount; break }
+                }
+                console.log(`[Solana Sniper] ⏳ Balance query attempt ${attempt}/8 — token account not ready yet`)
+              } catch (retryErr: any) {
+                console.warn(`[Solana Sniper] Balance retry ${attempt} error: ${retryErr.message?.slice(0, 40)}`)
               }
             }
           }
-          console.log(`[Solana Sniper] 💰 Token balance after buy: ${tokenBalanceRaw} raw units`)
+          if (tokenBalanceRaw === '0') {
+            console.warn(`[Solana Sniper] ⚠️ Could not confirm token balance after 8 attempts — monitor will refresh`)
+          } else {
+            console.log(`[Solana Sniper] 💰 Token balance confirmed: ${tokenBalanceRaw} raw units`)
+          }
         } catch (balErr: any) {
           console.warn(`[Solana Sniper] Could not fetch token balance: ${balErr.message?.slice(0, 60)}`)
-          // Fallback: use amountLamports as rough estimate (will likely fail on sell but won't lose funds)
-          tokenBalanceRaw = String(amountLamports)
+          // Use '0' — monitor will query fresh balance before selling
+          tokenBalanceRaw = '0'
         }
 
         const solPrice = await solAdapter.getSOLPrice()
@@ -1203,7 +1344,7 @@ export class SolanaSniperStrategy {
         })
 
         const snipeResult: SnipeResult = {
-          success: true, poolEvent: pool, txHash: result.txHash,
+          success: true, side: 'buy', poolEvent: pool, txHash: result.txHash,
           buyPrice: finalBuyAmount.toFixed(4), timestamp: Date.now(),
         }
         this.history.unshift(snipeResult)
@@ -1234,7 +1375,12 @@ export class SolanaSniperStrategy {
   // ══════════════════════════════════════════════════════
   private startPositionMonitor(solAdapter: SolanaAdapter): void {
     this.positionMonitor = setInterval(async () => {
+      // Skip if a previous cycle is still running — a sell can take up to 45s to confirm,
+      // and overlapping cycles would double-sell or splice the wrong position.
+      if (this.monitorRunning) return
       if (this.positions.length === 0) return
+      this.monitorRunning = true
+      try {
       const connection = solAdapter.getConnection()
 
       for (let i = this.positions.length - 1; i >= 0; i--) {
@@ -1245,14 +1391,47 @@ export class SolanaSniperStrategy {
           const sellAmount = (pos.tokenBalanceRaw && pos.tokenBalanceRaw !== '0' && BigInt(pos.tokenBalanceRaw) > 0n)
             ? pos.tokenBalanceRaw : null
           if (!sellAmount) {
-            // Can't price without knowing token balance — try to refresh it
+            // Try to refresh balance from chain before giving up
+            try {
+              const secretKey = this.getWalletSecretKey()
+              if (secretKey && connection) {
+                const walletPubkey = Keypair.fromSecretKey(secretKey).publicKey
+                const tokenAccounts = await connection.getParsedTokenAccountsByOwner(walletPubkey, {
+                  mint: new PublicKey(pos.tokenMint),
+                })
+                if (tokenAccounts.value.length > 0) {
+                  const fresh = tokenAccounts.value[0].account.data.parsed?.info?.tokenAmount?.amount
+                  if (fresh && fresh !== '0') { pos.tokenBalanceRaw = fresh; continue }
+                }
+              }
+            } catch {}
             pos.monitorFailCount = (pos.monitorFailCount || 0) + 1
-            if (pos.monitorFailCount >= 3) {
+            if (pos.monitorFailCount >= 5) {
+              // Emergency sell attempt before blacklisting — check the result so the user
+              // gets a clear manual-recovery message if the token is left in the wallet.
+              let sold = false
+              if (pos.tokenBalanceRaw && pos.tokenBalanceRaw !== '0') {
+                sold = await this.executeAutoSell(pos, solAdapter, 'emergency_unknown_balance').catch(() => false)
+              }
               this.failedSellTokens.add(pos.tokenMint)
+              this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint,
+                sold ? `Emergency sell succeeded (balance was unreadable for ${pos.monitorFailCount} cycles)`
+                     : `⛔ Could not sell after ${pos.monitorFailCount} cycles — token left in wallet, sell manually via Phantom`)
               this.positions.splice(i, 1)
             }
             continue
           }
+          // ── Time-based forced exit (sellTimeout, in seconds) ──
+          // Guarantees the buy→sell round-trip completes even if price stays flat
+          // (no TP/SL hit). Without this, a flat-price token would hold SOL forever.
+          const holdSeconds = (Date.now() - pos.buyTimestamp) / 1000
+          if (this.config.sellTimeout && holdSeconds >= this.config.sellTimeout) {
+            this.logActivity('sold', pos.tokenSymbol, pos.tokenMint,
+              `⏱️ TIMEOUT EXIT: held ${holdSeconds.toFixed(0)}s (limit ${this.config.sellTimeout}s) → closing position`)
+            await this.exitPosition(i, pos, solAdapter, 'timeout')
+            continue
+          }
+
           const quote = await solAdapter.getJupiterQuote(
             pos.tokenMint, SOL_MINT, sellAmount, 500
           )
@@ -1270,9 +1449,8 @@ export class SolanaSniperStrategy {
           if (pos.initialLiquidityUsd > 0 && currentLiquidity < pos.initialLiquidityUsd * 0.2) {
             this.logActivity('rug_alert', pos.tokenSymbol, pos.tokenMint,
               `🚨 RUG DETECTED: Liquidity dropped from $${pos.initialLiquidityUsd.toFixed(0)} to $${currentLiquidity.toFixed(0)}`)
-            // Auto-sell
-            await this.executeAutoSell(pos, solAdapter, 'rug_detected')
-            this.positions.splice(i, 1)
+            // Auto-sell (retried until confirmed)
+            await this.exitPosition(i, pos, solAdapter, 'rug_detected')
             continue
           }
 
@@ -1282,9 +1460,8 @@ export class SolanaSniperStrategy {
             if (whaleCheck.topHolderPct > 30 && multiplier < 0.85) {
               this.logActivity('whale_alert', pos.tokenSymbol, pos.tokenMint,
                 `🐋 WHALE DUMP: top holder ${whaleCheck.topHolderPct.toFixed(1)}%, price at ${multiplier.toFixed(2)}x → Auto-selling`)
-              await this.executeAutoSell(pos, solAdapter, 'whale_dump')
-              this.status.totalPnl += (currentUsd - pos.buyPriceUsd)
-              this.positions.splice(i, 1)
+              // P&L is recorded centrally inside exitPosition (single source of truth)
+              await this.exitPosition(i, pos, solAdapter, 'whale_dump')
               continue
             } else if (whaleCheck.topHolderPct > 25 && multiplier < 0.95) {
               this.logActivity('whale_alert', pos.tokenSymbol, pos.tokenMint,
@@ -1296,29 +1473,18 @@ export class SolanaSniperStrategy {
           if (this.config.autoSellTarget && multiplier >= this.config.autoSellTarget) {
             this.logActivity('sold', pos.tokenSymbol, pos.tokenMint,
               `🎉 TP HIT: ${multiplier.toFixed(2)}x (target: ${this.config.autoSellTarget}x) — Profit: $${(currentUsd - pos.buyPriceUsd).toFixed(2)}`)
-            await this.executeAutoSell(pos, solAdapter, 'take_profit')
-            this.status.totalPnl += currentUsd - pos.buyPriceUsd
-            this.positions.splice(i, 1)
+            // P&L recorded centrally inside exitPosition (single source of truth)
+            await this.exitPosition(i, pos, solAdapter, 'take_profit')
             continue
           }
 
           // ── #9: Stop Loss ──────────────────────────────
           const slThreshold = this.config.stopLoss ? (1 - this.config.stopLoss / 100) : 0.5
           if (multiplier <= slThreshold) {
-            const loss = pos.buyPriceUsd - currentUsd
             this.logActivity('sold', pos.tokenSymbol, pos.tokenMint,
-              `🛑 SL HIT: ${multiplier.toFixed(2)}x (limit: ${slThreshold.toFixed(2)}x) — Loss: $${loss.toFixed(2)}`)
-            await this.executeAutoSell(pos, solAdapter, 'stop_loss')
-            this.status.totalPnl -= loss
-            this.cumulativeLoss += loss / (await solAdapter.getSOLPrice() || 150)
-
-            // #11: Check cumulative loss limit
-            if (this.cumulativeLoss >= this.maxCumulativeLoss) {
-              this.tradingHalted = true
-              this.logActivity('skipped', 'ALL', SOL_MINT,
-                `🛑 TRADING HALTED: Cumulative loss ${this.cumulativeLoss.toFixed(4)} SOL exceeds limit ${this.maxCumulativeLoss} SOL`)
-            }
-            this.positions.splice(i, 1)
+              `🛑 SL HIT: ${multiplier.toFixed(2)}x (limit: ${slThreshold.toFixed(2)}x) — Loss: $${(pos.buyPriceUsd - currentUsd).toFixed(2)}`)
+            // P&L + cumulative-loss + trading-halt all handled centrally inside exitPosition
+            await this.exitPosition(i, pos, solAdapter, 'stop_loss')
             continue
           }
 
@@ -1332,24 +1498,31 @@ export class SolanaSniperStrategy {
               // Liquidity dropped >70% within 2 minutes
               this.logActivity('rug_alert', pos.tokenSymbol, pos.tokenMint,
                 `🚨 FAKE LIQUIDITY: Dropped ${((1 - last.usd / first.usd) * 100).toFixed(0)}% in ${timeDiff.toFixed(0)}s`)
-              await this.executeAutoSell(pos, solAdapter, 'fake_liquidity')
-              this.positions.splice(i, 1)
+              await this.exitPosition(i, pos, solAdapter, 'fake_liquidity')
               continue
             }
           }
         } catch (monitorErr) {
-          // Track consecutive monitor failures — if token can't be priced, it's likely a honeypot
           pos.monitorFailCount = (pos.monitorFailCount || 0) + 1
           console.warn(`[Solana Sniper] Monitor error for ${pos.tokenSymbol} (fail #${pos.monitorFailCount}):`, (monitorErr as Error).message?.slice(0, 60))
-          if (pos.monitorFailCount >= 3) {
-            console.error(`[Solana Sniper] ⛔ ${pos.tokenSymbol} failed monitoring ${pos.monitorFailCount}x — blacklisting`)
+          if (pos.monitorFailCount >= 5) {
+            console.error(`[Solana Sniper] ⛔ ${pos.tokenSymbol} failed monitoring ${pos.monitorFailCount}x — emergency sell then blacklist`)
+            // Try to sell before giving up — check the result for a clear user message
+            let sold = false
+            if (pos.tokenBalanceRaw && pos.tokenBalanceRaw !== '0') {
+              sold = await this.executeAutoSell(pos, solAdapter, 'emergency_monitor_fail').catch(() => false)
+            }
             this.failedSellTokens.add(pos.tokenMint)
             this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint,
-              `⛔ Token blacklisted: cannot get sell quote after ${pos.monitorFailCount} attempts — likely honeypot`
+              sold ? `Emergency sell succeeded after ${pos.monitorFailCount} monitor failures`
+                   : `⛔ Could not sell after ${pos.monitorFailCount} monitor failures — token left in wallet, sell manually via Phantom`
             )
             this.positions.splice(i, 1)
           }
         }
+      }
+      } finally {
+        this.monitorRunning = false
       }
     }, 15000)
   }
@@ -1357,14 +1530,14 @@ export class SolanaSniperStrategy {
   // ── Auto-sell helper (#1 fix — uses real wallet key) ────
   private async executeAutoSell(
     pos: SolanaPosition, solAdapter: SolanaAdapter, reason: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     console.log(`[Solana Sniper] 📤 Auto-selling ${pos.tokenSymbol} (${reason})`)
     try {
       const secretKey = this.getWalletSecretKey()
       if (!secretKey) {
         this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint, 'Auto-sell failed: Wallet locked')
         console.log('[Solana Sniper] ⚠️ Cannot auto-sell: wallet locked or no active wallet')
-        return
+        return false
       }
 
       // Re-query FRESH token balance at sell time (balance may have changed since buy)
@@ -1388,18 +1561,23 @@ export class SolanaSniperStrategy {
         console.warn(`[Solana Sniper] Could not refresh balance, using cached: ${balErr.message?.slice(0, 40)}`)
       }
 
-      // Final validation: don't attempt sell with invalid amount
+      // Final validation: don't attempt sell with invalid amount.
+      // Return TRUE so the caller stops tracking — balance 0 means nothing to sell
+      // (either already sold, or tokens never arrived). Retrying can't help.
       if (!sellAmount || sellAmount === '0') {
-        this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint, 'Auto-sell skipped: Token balance is 0')
-        return
+        this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint, 'Auto-sell skipped: Token balance is 0 (nothing to sell)')
+        return true
       }
 
-      // Ensure slippage is in BPS for sell too — need HIGH slippage for new tokens
-      let sellSlippageBps = this.config.slippageTolerance
-      if (sellSlippageBps <= 50) sellSlippageBps = sellSlippageBps * 100
-      if (sellSlippageBps < 1500) sellSlippageBps = 5000 // 50% slippage for sell too
+      // CLOSE-AT-ANY-PRICE: use maximum slippage on sells so Jupiter always accepts
+      // the route and the position can be closed regardless of price impact. P&L irrelevant.
+      const sellSlippageBps = 9900 // 99% — guarantee the sell goes through
 
-      const priorityFeeLamports = (this.config as any).priorityFee
+      // Priority fee ONLY on the first sell attempt. On retries (likely an on-chain revert
+      // that won't fix itself — e.g. conditional honeypot), drop it so each reverted attempt
+      // costs only the ~0.000005 SOL base fee instead of burning the full priority fee 10×.
+      const isFirstSellAttempt = !pos.sellRetries
+      const priorityFeeLamports = (isFirstSellAttempt && (this.config as any).priorityFee)
         ? Math.floor(Number((this.config as any).priorityFee) * LAMPORTS_PER_SOL)
         : undefined;
 
@@ -1425,17 +1603,94 @@ export class SolanaSniperStrategy {
       if (result.success) {
         this.logActivity('sold', pos.tokenSymbol, pos.tokenMint, `Sold (${reason}) | TX: ${result.txHash?.slice(0, 16)}...`)
         console.log(`[Solana Sniper] ✅ Sold: ${result.txHash}`)
+        return true
       } else {
-        // Sell returned but failed — blacklist the token
-        this.failedSellTokens.add(pos.tokenMint)
-        this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint, `⛔ Token blacklisted: sell failed (${result.error?.slice(0, 60)})`)
+        // Sell failed THIS attempt — do NOT blacklist here; caller (exitPosition) retries.
+        console.warn(`[Solana Sniper] ⚠️ Sell attempt failed: ${result.error?.slice(0, 80)}`)
+        // Distinguish a TRUE on-chain revert (tx submitted + failed = honeypot signal, costs a fee)
+        // from a "no route" failure (submits nothing, costs nothing). Only count real reverts.
+        if (/on-chain error|reverted/i.test(result.error || '')) {
+          pos.sellReverts = (pos.sellReverts || 0) + 1
+        }
+        return false
       }
     } catch (err: any) {
-      // ── BLACKLIST: Mark token as failed-sell to prevent re-buying ──
-      this.failedSellTokens.add(pos.tokenMint)
-      this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint, `⛔ Token blacklisted: sell failed — will not buy again`)
-      console.warn(`[Solana Sniper] ❌ Auto-sell failed: ${err.message?.slice(0, 60)}`)
+      console.warn(`[Solana Sniper] ❌ Auto-sell threw: ${err.message?.slice(0, 60)}`)
+      return false
     }
+  }
+
+  // ── Close a position safely: only stop tracking on a CONFIRMED sell ──
+  // On failure, keep the position and retry next monitor cycle (up to 10x) so a
+  // transient RPC/route error can never strand tokens. Returns true if sold.
+  private async exitPosition(
+    index: number, pos: SolanaPosition, solAdapter: SolanaAdapter, reason: string
+  ): Promise<boolean> {
+    // Best-effort current value (pre-sell quote) for realized-P&L reporting.
+    // Falls back to break-even if the quote can't be fetched — display only, never blocks the sell.
+    let valueUsd = pos.buyPriceUsd
+    try {
+      if (pos.tokenBalanceRaw && pos.tokenBalanceRaw !== '0' && BigInt(pos.tokenBalanceRaw) > 0n) {
+        const q = await solAdapter.getJupiterQuote(pos.tokenMint, SOL_MINT, pos.tokenBalanceRaw, 500)
+        if (q?.outAmount) {
+          const solOut = Number(q.outAmount) / LAMPORTS_PER_SOL
+          const solPrice = await solAdapter.getSOLPrice()
+          valueUsd = solOut * solPrice
+        }
+      }
+    } catch { /* keep break-even fallback */ }
+
+    const sold = await this.executeAutoSell(pos, solAdapter, reason)
+    if (sold) {
+      this.positions.splice(index, 1)
+
+      // ── Realized P&L (single source of truth — all 6 exit reasons go through here) ──
+      const pnl = valueUsd - pos.buyPriceUsd
+      this.status.totalPnl += pnl
+      if (pnl < 0) {
+        const solPrice = await solAdapter.getSOLPrice().catch(() => 150)
+        this.cumulativeLoss += Math.abs(pnl) / (solPrice || 150)
+        if (this.cumulativeLoss >= this.maxCumulativeLoss) {
+          this.tradingHalted = true
+          this.logActivity('skipped', 'ALL', SOL_MINT,
+            `🛑 TRADING HALTED: Cumulative loss ${this.cumulativeLoss.toFixed(4)} SOL exceeds limit ${this.maxCumulativeLoss} SOL`)
+        }
+      }
+
+      // ── Record the SELL in history so Dashboard Recent Activity + P&L show it ──
+      const sellResult: SnipeResult = {
+        success: true,
+        side: 'sell',
+        poolEvent: {
+          token0: { symbol: pos.tokenSymbol, address: pos.tokenMint, name: pos.tokenSymbol },
+          token1: { symbol: 'SOL', address: SOL_MINT, name: 'SOL' },
+        },
+        buyPrice: `SELL (${reason})`,
+        profitLoss: pnl,
+        timestamp: Date.now(),
+      }
+      this.history.unshift(sellResult)
+      if (this.history.length > 50) this.history.pop()
+      this.emitToRenderer(IPC_CHANNELS.SNIPER.ON_SNIPE_EXECUTED, sellResult)
+      return true
+    }
+    pos.sellRetries = (pos.sellRetries || 0) + 1
+    // Give up after 10 total retries OR 3 confirmed ON-CHAIN reverts. A reverting sell is
+    // almost certainly a honeypot — retrying just burns fees, so we stop fast. "No route"
+    // failures submit nothing (no fee) and keep the full 10-retry budget.
+    const honeypotConfirmed = (pos.sellReverts || 0) >= 3
+    if (pos.sellRetries >= 10 || honeypotConfirmed) {
+      this.failedSellTokens.add(pos.tokenMint)
+      this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint,
+        honeypotConfirmed
+          ? `⛔ Sell reverted on-chain ${pos.sellReverts}x (likely honeypot) — token left in wallet, sell manually via Phantom`
+          : `⛔ Sell failed ${pos.sellRetries}x (${reason}) — token left in wallet, sell manually via Phantom`)
+      this.positions.splice(index, 1)
+    } else {
+      this.logActivity('skipped', pos.tokenSymbol, pos.tokenMint,
+        `⚠️ Sell attempt ${pos.sellRetries}/10 failed (${reason}) — retrying in 15s`)
+    }
+    return false
   }
 
   // ── Estimate current liquidity ─────────────────────────

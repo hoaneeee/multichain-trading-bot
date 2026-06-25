@@ -68,7 +68,13 @@ interface TrackedPosition {
   chainId: number
   wethAddress: string
   monitorFailCount: number // Consecutive monitor failures
+  sellRetries?: number     // Consecutive failed sell attempts — retried until sold or capped
 }
+
+// ⚙️ ONE SWITCH — open-position cap for the EVM sniper.
+//   1   = TEST: hold at most 1 position at a time (protects funds).
+//   999 = CLIENT/PRODUCTION: effectively unlimited → continuous firing.
+const MAX_OPEN_POSITIONS_EVM = 999
 
 export class SniperStrategy {
   private config: SniperConfig
@@ -85,6 +91,9 @@ export class SniperStrategy {
   // Blacklists to prevent duplicate buys and re-buying failed tokens
   private boughtTokens = new Set<string>()        // tokens we already bought
   private failedSellTokens = new Set<string>()     // tokens that failed to sell (honeypot/scam)
+  // Concurrency guards (same pattern as Solana sniper)
+  private buyingInProgress = false                 // serialize buys across detections
+  private monitorRunning = false                   // prevent overlapping monitor cycles
 
   constructor() {
     this.config = {
@@ -448,11 +457,27 @@ export class SniperStrategy {
     // Default safetyScore to 60 when honeypot check is OFF (not checked ≠ unsafe)
     if (poolEvent.safetyScore === undefined) poolEvent.safetyScore = 60
     if (this.config.autoExecute) {
+      // Open-position cap + mutex (same as Solana sniper) — prevents draining the wallet
+      // with parallel buys. TEST: 1 position. CLIENT continuous: raise MAX_OPEN_POSITIONS_EVM.
+      if (this.positions.length >= MAX_OPEN_POSITIONS_EVM) {
+        this.logActivity('skipped', tokenSymbol, tokenMint,
+          `Skipped: holding ${this.positions.length}/${MAX_OPEN_POSITIONS_EVM} open positions — waiting for one to close`)
+        return
+      }
+      if (this.buyingInProgress) {
+        this.logActivity('skipped', tokenSymbol, tokenMint, 'Skipped: buy already in progress')
+        return
+      }
+      this.buyingInProgress = true
       // FORCE EXECUTION: Ignore honeypot and safety score to guarantee trade executes
       this.logActivity('bought', tokenSymbol, tokenMint,
         `Buying: ${token0Info.symbol}/${token1Info.symbol} (Forced execution)`
       )
-      await this.executeBuy(poolEvent, dexKey, provider)
+      try {
+        await this.executeBuy(poolEvent, dexKey, provider)
+      } finally {
+        this.buyingInProgress = false
+      }
     } else if (!this.config.autoExecute) {
       this.logActivity('detected', tokenSymbol, tokenMint,
         `Token found. Auto Execute is OFF.`
@@ -519,7 +544,6 @@ export class SniperStrategy {
     if (!dex) return
 
     console.log(`[Sniper] 🎯 Executing REAL buy: ${pool.token0.symbol}/${pool.token1.symbol}`)
-    this.status.snipesExecuted++
 
     try {
       // Get signer (decrypts wallet key)
@@ -530,6 +554,8 @@ export class SniperStrategy {
         this.logActivity('skipped', pool.token0.symbol, '', 'Buy skipped: Buy amount is 0')
         return
       }
+
+      this.status.snipesExecuted++ // only after validations pass
       const gasParams = await txManager.getGasParams(this.config.chainId, this.config.gasPriority)
       const deadline = Math.floor(Date.now() / 1000) + 300
 
@@ -653,7 +679,10 @@ export class SniperStrategy {
     if (this.positionMonitor) clearInterval(this.positionMonitor)
 
     this.positionMonitor = setInterval(async () => {
+      if (this.monitorRunning) return // a sell can take long to confirm — don't overlap cycles
       if (this.positions.length === 0) return
+      this.monitorRunning = true
+      try {
 
       for (let i = this.positions.length - 1; i >= 0; i--) {
         const pos = this.positions[i]
@@ -661,11 +690,27 @@ export class SniperStrategy {
           const dex = DEX_CONFIGS[pos.dexKey]
           if (!dex) continue
 
-          const router = new ethers.Contract(dex.routerAddress, ROUTER_V2_ABI, provider)
-
-          // Get current value of our tokens in native
-          const currentAmountsOut = await router.getAmountsOut(pos.buyAmount, [pos.tokenAddress, pos.wethAddress])
-          const currentValueNative = Number(ethers.formatEther(currentAmountsOut[1]))
+          // Use V3 quoter for V3 positions, V2 getAmountsOut for V2
+          let currentValueNative: number
+          if (isV3Dex(pos.dexKey) && dex.quoterAddress) {
+            try {
+              const quoter = new ethers.Contract(dex.quoterAddress, V3_QUOTER_ABI, provider)
+              const result = await quoter.quoteExactInputSingle.staticCall({
+                tokenIn: pos.tokenAddress, tokenOut: pos.wethAddress,
+                amountIn: pos.buyAmount, fee: 3000, sqrtPriceLimitX96: 0,
+              })
+              currentValueNative = Number(ethers.formatEther(result[0] as bigint))
+            } catch {
+              // V3 quote failed — try V2 as fallback
+              const router = new ethers.Contract(dex.routerAddress, ROUTER_V2_ABI, provider)
+              const amounts = await router.getAmountsOut(pos.buyAmount, [pos.tokenAddress, pos.wethAddress])
+              currentValueNative = Number(ethers.formatEther(amounts[1] as bigint))
+            }
+          } else {
+            const router = new ethers.Contract(dex.routerAddress, ROUTER_V2_ABI, provider)
+            const currentAmountsOut = await router.getAmountsOut(pos.buyAmount, [pos.tokenAddress, pos.wethAddress])
+            currentValueNative = Number(ethers.formatEther(currentAmountsOut[1]))
+          }
           const buyValueNative = pos.buyPrice * Number(ethers.formatEther(pos.buyAmount))
           const multiplier = buyValueNative > 0 ? currentValueNative / buyValueNative : 0
 
@@ -674,40 +719,64 @@ export class SniperStrategy {
           // Take Profit
           if (multiplier >= (this.config.autoSellTarget ?? 2)) {
             console.log(`[Sniper] 🎉 Take Profit triggered: ${pos.tokenSymbol} at ${multiplier.toFixed(2)}x`)
-            await this.executeSell(pos, 'TP')
-            this.positions.splice(i, 1)
+            await this.sellAndManage(pos, i, 'TP')
           }
           // Stop Loss
           else if (multiplier <= (1 - (this.config.stopLoss ?? 50) / 100)) {
             console.log(`[Sniper] 🛑 Stop Loss triggered: ${pos.tokenSymbol} at ${multiplier.toFixed(2)}x`)
-            await this.executeSell(pos, 'SL')
-            this.positions.splice(i, 1)
+            await this.sellAndManage(pos, i, 'SL')
           }
         } catch (err) {
           // Track consecutive monitor failures — if token can't be priced, it's likely a honeypot
           pos.monitorFailCount = (pos.monitorFailCount || 0) + 1
           console.warn(`[Sniper] Monitor error for ${pos.tokenSymbol} (fail #${pos.monitorFailCount}):`, (err as Error).message?.slice(0, 60))
-          if (pos.monitorFailCount >= 3) {
-            console.error(`[Sniper] ⛔ ${pos.tokenSymbol} failed monitoring ${pos.monitorFailCount}x — blacklisting as unsellable`)
-            this.failedSellTokens.add(pos.tokenAddress.toLowerCase())
+          if (pos.monitorFailCount >= 5) {
+            // Try a blind emergency sell (minOut=0) BEFORE giving up — don't strand tokens
+            console.error(`[Sniper] ⛔ ${pos.tokenSymbol} failed monitoring ${pos.monitorFailCount}x — emergency sell then blacklist`)
+            const sold = await this.executeSell(pos, 'SL').catch(() => false)
+            if (!sold) this.failedSellTokens.add(pos.tokenAddress.toLowerCase())
             this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress,
-              `⛔ Token blacklisted: cannot get sell quote after ${pos.monitorFailCount} attempts — likely honeypot`
+              sold ? `Emergency sell succeeded after ${pos.monitorFailCount} monitor failures`
+                   : `⛔ Token left in wallet after ${pos.monitorFailCount} monitor failures — sell manually`
             )
             this.positions.splice(i, 1)
           }
         }
       }
+      } finally {
+        this.monitorRunning = false
+      }
     }, 15000)
+  }
+
+  /**
+   * Sell and manage retry/removal — only stop tracking on a CONFIRMED sell.
+   * On failure, keep the position and retry next cycle (up to 10x) so a transient
+   * RPC/route error never strands tokens permanently.
+   */
+  private async sellAndManage(pos: TrackedPosition, index: number, reason: 'TP' | 'SL'): Promise<void> {
+    const sold = await this.executeSell(pos, reason)
+    if (sold) { this.positions.splice(index, 1); return }
+    pos.sellRetries = (pos.sellRetries || 0) + 1
+    if (pos.sellRetries >= 10) {
+      this.failedSellTokens.add(pos.tokenAddress.toLowerCase())
+      this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress,
+        `⛔ Sell failed ${pos.sellRetries}x (${reason}) — token left in wallet, sell manually`)
+      this.positions.splice(index, 1)
+    } else {
+      this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress,
+        `⚠️ Sell attempt ${pos.sellRetries}/10 failed (${reason}) — retrying in 15s`)
+    }
   }
 
   /**
    * REAL SELL EXECUTION — auto-sell with approval + swap
    */
-  private async executeSell(pos: TrackedPosition, reason: 'TP' | 'SL'): Promise<void> {
+  private async executeSell(pos: TrackedPosition, reason: 'TP' | 'SL'): Promise<boolean> {
     try {
       const signer = getSignerForChain(pos.chainId)
       const dex = DEX_CONFIGS[pos.dexKey]
-      if (!dex) return
+      if (!dex) return false
 
       // Query FRESH token balance (may differ from buyAmount if token has transfer fees)
       const adapter = chainManager.getEVMAdapter(pos.chainId)
@@ -718,10 +787,10 @@ export class SniperStrategy {
           const tokenContract = new ethers.Contract(pos.tokenAddress, ERC20_ABI, provider)
           const freshBalance = (await tokenContract.balanceOf(signer.address)) as bigint
           if (freshBalance === 0n) {
+            // Nothing to sell (already sold, or tokens never arrived) — stop tracking, no retry.
             console.log(`[Sniper] ⚠️ Token balance is 0 — nothing to sell`)
-            this.failedSellTokens.add(pos.tokenAddress.toLowerCase())
-            this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress, '⛔ Token balance is 0 — blacklisted')
-            return
+            this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress, 'Token balance is 0 — position closed')
+            return true
           }
           if (freshBalance !== pos.buyAmount) {
             console.log(`[Sniper] 📊 Balance changed: cached=${pos.buyAmount}, fresh=${freshBalance}`)
@@ -736,40 +805,47 @@ export class SniperStrategy {
       )
       if (!approvalResult.success) {
         console.error(`[Sniper] ❌ Approval failed for sell: ${approvalResult.error}`)
-        // If approval fails, the token is likely a honeypot — blacklist it
-        this.failedSellTokens.add(pos.tokenAddress.toLowerCase())
-        this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress,
-          `⛔ Token blacklisted: approval failed (${approvalResult.error?.slice(0, 40)})`
-        )
-        return
+        // Don't blacklist here — caller (sellAndManage) retries, then gives up after 10x.
+        return false
       }
-
-      const router = new ethers.Contract(dex.routerAddress, ROUTER_V2_ABI, signer)
-
-      // Get min output with slippage
-      const amountsOut = await router.getAmountsOut(sellAmount, [pos.tokenAddress, pos.wethAddress])
-      const expectedNative = amountsOut[1] as bigint
-      if (expectedNative === 0n) {
-        console.log(`[Sniper] ⚠️ Sell quote returned 0 — token may be unsellable`)
-        this.failedSellTokens.add(pos.tokenAddress.toLowerCase())
-        this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress, '⛔ Token blacklisted: sell quote is 0')
-        return
-      }
-      const minOut = expectedNative * BigInt(100 - this.config.slippageTolerance) / 100n
 
       const gasParams = await txManager.getGasParams(pos.chainId, 'fast')
       const deadline = Math.floor(Date.now() / 1000) + 300
+      let tx: ethers.TransactionResponse
+      let expectedNative: bigint
 
-      const tx = await router.swapExactTokensForETHSupportingFeeOnTransferTokens(
-        sellAmount,
-        minOut,
-        [pos.tokenAddress, pos.wethAddress],
-        signer.address,
-        deadline,
-        gasParams
-      )
+      // CLOSE-AT-ANY-PRICE: minOut is ALWAYS 0 on sells so the position can always
+      // be closed regardless of price movement / slippage. We don't care about P&L —
+      // the goal is to guarantee the position exits. expectedNative is informational only.
+      if (isV3Dex(pos.dexKey) && dex.quoterAddress) {
+        // V3 sell path
+        const quoter = new ethers.Contract(dex.quoterAddress, V3_QUOTER_ABI, signer)
+        const router = new ethers.Contract(dex.routerAddress, ROUTER_V3_ABI, signer)
+        let quoteOut = 0n
+        try {
+          const result = await quoter.quoteExactInputSingle.staticCall({ tokenIn: pos.tokenAddress, tokenOut: pos.wethAddress, amountIn: sellAmount, fee: 3000, sqrtPriceLimitX96: 0 })
+          quoteOut = result[0] as bigint
+        } catch {}
+        expectedNative = quoteOut
+        tx = await router.exactInputSingle({ tokenIn: pos.tokenAddress, tokenOut: pos.wethAddress, fee: 3000, recipient: signer.address, deadline, amountIn: sellAmount, amountOutMinimum: 0n, sqrtPriceLimitX96: 0 }, gasParams)
+      } else {
+        // V2 sell path
+        const router = new ethers.Contract(dex.routerAddress, ROUTER_V2_ABI, signer)
+        try {
+          const amountsOut = await router.getAmountsOut(sellAmount, [pos.tokenAddress, pos.wethAddress])
+          expectedNative = amountsOut[1] as bigint
+        } catch { expectedNative = 0n }
+        // Send even if the quote is 0 — minOut=0 means the swap still executes
+        tx = await router.swapExactTokensForETHSupportingFeeOnTransferTokens(sellAmount, 0n, [pos.tokenAddress, pos.wethAddress], signer.address, deadline, gasParams)
+      }
 
       const receipt = await tx.wait(1)
+      // Verify the sell actually succeeded on-chain — a reverted tx must NOT count as sold
+      // (otherwise the position is dropped while tokens remain in the wallet).
+      if (!receipt || receipt.status !== 1) {
+        console.warn(`[Sniper] ⚠️ ${reason} Sell tx reverted: ${tx.hash}`)
+        return false
+      }
       const sellValue = Number(ethers.formatEther(expectedNative))
 
       console.log(`[Sniper] ✅ ${reason} Sell confirmed: ${tx.hash} | Got: ${sellValue.toFixed(4)} native`)
@@ -781,13 +857,11 @@ export class SniperStrategy {
         txHash: tx.hash,
         timestamp: Date.now(),
       })
+      return true
     } catch (error: any) {
       console.error(`[Sniper] ❌ ${reason} Sell failed:`, error.message?.slice(0, 120))
-      // ── BLACKLIST: Mark token as failed-sell to prevent re-buying ──
-      this.failedSellTokens.add(pos.tokenAddress.toLowerCase())
-      this.logActivity('skipped', pos.tokenSymbol, pos.tokenAddress,
-        `⛔ Token blacklisted: sell failed — will not buy again`
-      )
+      // Don't blacklist here — caller (sellAndManage) retries, then gives up after 10x.
+      return false
     }
   }
 

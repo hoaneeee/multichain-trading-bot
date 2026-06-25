@@ -64,7 +64,6 @@ export default function Arbitrage() {
   }, [])
 
   useEffect(() => {
-    setSelectedChain(config.chainId)
     setMinProfit(config.minProfitUsd)
     setScanInterval(config.scanInterval / 1000)
     setMaxTradeSize(config.maxTradeSize)
@@ -153,7 +152,7 @@ export default function Arbitrage() {
             <div style={{ flex: 1 }}>
               <Tooltip text="Select the blockchain network to scan for arbitrage opportunities between DEXs."><label style={labelSt}>Chain ⓘ</label></Tooltip>
               <select className="input-field" value={selectedChain}
-                onChange={e => { setSelectedChain(Number(e.target.value)); setSelectedPairIdx(0) }}
+                onChange={e => { const cid = Number(e.target.value); setSelectedChain(cid); setSelectedPairIdx(0); updateConfig({ chainId: cid }) }}
                 disabled={status.isRunning}
               >
                 {DEX_PAIRS.map(c => (
@@ -241,10 +240,10 @@ export default function Arbitrage() {
           <div className="glass-card stat-card">
             <div className="stat-label">Total Profit</div>
             <div className={`stat-value ${status.totalProfit >= 0 ? 'text-profit' : 'text-loss'}`}>
-              {status.totalProfit >= 0 ? '+' : ''}${status.totalProfit.toFixed(2)}
+              {status.totalProfit >= 0 ? '+' : ''}${status.totalProfit.toFixed(4)}
             </div>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-              Gas: ${status.totalGasCost.toFixed(2)}
+              Gas: ${status.totalGasCost.toFixed(4)}
             </div>
           </div>
         </div>
@@ -294,12 +293,12 @@ export default function Arbitrage() {
                     <td style={{ color: o.spreadPercent > 0.5 ? 'var(--color-success)' : 'var(--text-muted)' }}>
                       {o.spreadPercent.toFixed(2)}%
                     </td>
-                    <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-success)' }}>${o.grossProfit.toFixed(2)}</td>
-                    <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-warning)' }}>${o.estimatedGas.toFixed(2)}</td>
+                    <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-success)' }}>${o.grossProfit.toFixed(4)}</td>
+                    <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-warning)' }}>${o.estimatedGas.toFixed(4)}</td>
                     <td style={{
                       fontFamily: 'var(--font-mono)', fontWeight: 600,
                       color: o.netProfit > 0 ? 'var(--color-success)' : 'var(--color-danger)',
-                    }}>${o.netProfit.toFixed(2)}</td>
+                    }}>${o.netProfit.toFixed(4)}</td>
                     <td>
                       <span className={`badge ${o.isExecutable ? 'badge-success' : 'badge-warning'}`}>
                         {o.isExecutable ? '✓ Executable' : 'Low Spread'}

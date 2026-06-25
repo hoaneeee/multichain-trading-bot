@@ -36,6 +36,9 @@ let activeWalletId: string | null = null
 let autoLockTimer: ReturnType<typeof setTimeout> | null = null
 let autoLockMs: number = 5 * 60 * 1000 // default 5 minutes
 let autoLockDisabled = false // Disabled when bot strategies are running
+// Ref-count: multiple strategies (sniper + MEV + arbitrage) can run at once.
+// Auto-lock must stay disabled until the LAST one stops, not the first.
+let autoLockDisableCount = 0
 
 /**
  * Reset auto-lock timer. Called on every wallet operation.
@@ -62,18 +65,25 @@ export function keepAlive(): void {
  * Disable auto-lock entirely (when bot strategies are running).
  */
 export function disableAutoLock(): void {
+  autoLockDisableCount++
   autoLockDisabled = true
   if (autoLockTimer) { clearTimeout(autoLockTimer); autoLockTimer = null }
-  console.log('[Wallet] Auto-lock DISABLED (bot strategy active)')
+  console.log(`[Wallet] Auto-lock DISABLED (active strategies: ${autoLockDisableCount})`)
 }
 
 /**
- * Re-enable auto-lock (when all strategies stop).
+ * Re-enable auto-lock — only when the LAST strategy stops (ref-counted).
+ * Prevents one strategy's stop() from locking the wallet while others still trade.
  */
 export function enableAutoLock(): void {
-  autoLockDisabled = false
-  resetAutoLock()
-  console.log('[Wallet] Auto-lock re-enabled')
+  autoLockDisableCount = Math.max(0, autoLockDisableCount - 1)
+  if (autoLockDisableCount === 0) {
+    autoLockDisabled = false
+    resetAutoLock()
+    console.log('[Wallet] Auto-lock re-enabled (all strategies stopped)')
+  } else {
+    console.log(`[Wallet] Auto-lock still disabled (${autoLockDisableCount} strategies running)`)
+  }
 }
 
 /**
@@ -131,6 +141,12 @@ export function unlock(password: string): boolean {
   if (!isValid) return false
 
   derivedKey = deriveKey(password, vault.salt)
+
+  // Auto-restore active wallet after unlock/restart
+  if (!activeWalletId && vault.wallets.length > 0) {
+    activeWalletId = (vault as any).lastActiveWalletId || vault.wallets[0].id
+  }
+
   resetAutoLock()
   return true
 }
@@ -165,6 +181,8 @@ export function setActiveWallet(id: string): void {
   const exists = vault.wallets.some(w => w.id === id)
   if (!exists) throw new Error(`Wallet ${id} not found`)
   activeWalletId = id
+  // Persist so it survives app restarts
+  store.set('vault', { ...vault, lastActiveWalletId: id } as any)
   resetAutoLock()
 }
 

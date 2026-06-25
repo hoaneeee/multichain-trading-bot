@@ -27,7 +27,7 @@ interface SniperState {
 
 export const useSniperStore = create<SniperState>((set, get) => ({
   config: {
-    enabled: false, chainId: 56, dex: 'pancakeswap', buyAmount: '0.05',
+    enabled: false, chainId: 56, dex: 'pancakeswap', buyAmount: '0.01',
     slippageTolerance: 15, gasPriority: 'fast' as const, autoSellTarget: 2, stopLoss: 50,
     maxBuyTax: 10, maxSellTax: 10, honeypotCheck: true, autoExecute: false,
     priorityFee: 0.001, sellSlippage: 40, sellTimeout: 1000, trailingStopLoss: false,
